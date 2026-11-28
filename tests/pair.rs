@@ -8,8 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use coqui_builder::builder::BuildError;
 use coqui_peer::pair::{
     Channel, CodeAlphabet, DeskLimits, Mode, PairRefusal, Paired, Pairing, PairingDesk,
-    PairingDeskBuilder, PairingError, PairingJoiner, PairingOptions, PairingResponder, Rotation,
-    Shown,
+    PairingDeskBuilder, PairingError, PairingJoiner, PairingOptions, PairingResponder,
+    PairingStore, Rotation, Shown,
 };
 use coqui_peer::{Clock, Error, InvitationOptions, KeyMaterial, Random, TrustStore};
 
@@ -195,6 +195,81 @@ fn refused(result: &Result<Paired, PairingError>) -> Option<PairRefusal> {
         Err(PairingError::Refused(refusal)) => Some(*refusal),
         _ => None,
     }
+}
+
+/// A host's own storage: it forwards to a directory store and records what the responder asked it.
+#[derive(Clone)]
+struct HostStore {
+    inner: TrustStore,
+    asked: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// Answers `accepted_key` with nothing, as a store that took the key but does not hold it.
+    forgetful: bool,
+}
+
+impl PairingStore for HostStore {
+    fn accept_key(&self, key: &KeyMaterial) -> Result<coqui_peer::PeerId, Error> {
+        self.asked.lock().unwrap().push("accept_key");
+        self.inner.accept_key(key)
+    }
+
+    fn redeem(&self, secret: &[u8; 32]) -> Result<coqui_peer::Invitation, Error> {
+        self.asked.lock().unwrap().push("redeem");
+        self.inner.redeem(secret)
+    }
+
+    fn accepted_key(&self, id: &coqui_peer::PeerId) -> Option<KeyMaterial> {
+        self.asked.lock().unwrap().push("accepted_key");
+        if self.forgetful {
+            None
+        } else {
+            self.inner.accepted_key(id)
+        }
+    }
+}
+
+fn host_pairing(forgetful: bool) -> (Run, HostStore, Responder) {
+    let world = fresh();
+    let (joiner_key, responder_key) = (key(1), key(2));
+    let invitation = world
+        .store
+        .invite(&counting(7), InvitationOptions::default(), "tablet")
+        .unwrap();
+    let host = HostStore {
+        inner: world.store.clone(),
+        asked: Arc::default(),
+        forgetful,
+    };
+    let joiner = Pairing::invitation(responder_key.id(), invitation.secret)
+        .join(proven(&joiner_key, &responder_key, b"bound"))
+        .unwrap();
+    let responder = PairingResponder::new(
+        proven(&responder_key, &joiner_key, b"bound"),
+        &host,
+        &world.desk,
+        None,
+    );
+    let outcome = run(joiner, responder, &world.desk, |_| {}, untouched);
+    (outcome, host, world)
+}
+
+#[test]
+fn a_host_store_redeems_and_accepts_through_the_trait() {
+    let (outcome, host, _world) = host_pairing(false);
+    assert_eq!(outcome.responder.unwrap().peer, key(1));
+    assert_eq!(
+        *host.asked.lock().unwrap(),
+        ["redeem", "accept_key", "accepted_key"]
+    );
+    assert!(host.inner.is_accepted(&key(1).id()));
+}
+
+#[test]
+fn a_store_that_does_not_hold_the_key_it_accepted_is_not_a_pairing() {
+    let (outcome, _host, _world) = host_pairing(true);
+    assert!(matches!(
+        outcome.responder,
+        Err(PairingError::Local(Error::NotAccepted))
+    ));
 }
 
 // Invitations.
