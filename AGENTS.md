@@ -120,7 +120,7 @@ impl TrustStore {
 }
 pub struct InvitationOptions { pub valid_for: Duration, pub uses: u32 }        // Default: 24 h, 1
 pub struct Invitation { pub secret: [u8; 32], pub expires: SystemTime, pub uses: u32, pub label: String }
-impl Invitation { pub fn id(&self) -> InvitationId; }                           // Debug hides the secret
+impl Invitation { pub fn id(&self) -> InvitationId; pub fn redeemed(secret: [u8; 32], expires: SystemTime, uses_left: u32, label: &str) -> Result<Invitation, Error>; }   // Debug hides the secret; redeemed is how a PairingStore of another crate builds its redeem answer, label checked as invite does (InvalidOptions)
 pub struct InvitationId;   // Copy, Ord, Display/FromStr = 64 hex; InvitationId::of(&secret) = SHA-256
 pub struct InvitationEntry { pub id: InvitationId, pub expires: SystemTime, pub uses: u32, pub label: String }
 pub const MAX_LABEL: usize = 128;

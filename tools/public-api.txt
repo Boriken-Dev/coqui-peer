@@ -415,6 +415,7 @@ pub coqui_peer::Invitation::secret: [u8; 32]
 pub coqui_peer::Invitation::uses: u32
 impl coqui_peer::Invitation
 pub fn coqui_peer::Invitation::id(&self) -> coqui_peer::InvitationId
+pub fn coqui_peer::Invitation::redeemed([u8; 32], std::time::SystemTime, u32, &str) -> core::result::Result<Self, coqui_peer::Error>
 impl core::fmt::Debug for coqui_peer::Invitation
 pub fn coqui_peer::Invitation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::ops::drop::Drop for coqui_peer::Invitation
