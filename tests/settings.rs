@@ -84,13 +84,20 @@ fn every_limit_has_a_default_the_description_states() {
 
 #[test]
 fn a_digest_is_its_lowercase_name() {
-    let all = [Digest::Sha256, Digest::Sha384, Digest::Sha512, Digest::Sha1];
+    let all = [
+        Digest::Sha256,
+        Digest::Sha384,
+        Digest::Sha512,
+        Digest::Sha1,
+        Digest::Md5,
+    ];
     assert_round_trip(&all);
     for digest in all {
         assert_eq!(digest.to_text(), digest.name());
     }
     assert_eq!(Digest::from_text("sha384").unwrap(), Digest::Sha384);
-    assert!(Digest::from_text("md5").is_err());
+    assert_eq!(Digest::from_text("md5").unwrap(), Digest::Md5);
+    assert!(Digest::from_text("md4").is_err());
     assert!(Digest::from_text("SHA384").is_err());
 }
 

@@ -33,6 +33,8 @@ coqui-transport = ["dep:coqui-transport"]
 # Hex, base32 and the base64 of PEM.
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 # Digests of ids. Pre-1.0: the RustCrypto hashes' current release line.
+# MD5, read only so a fingerprint another tool prints can be named; an allow-list decides whether it is accepted.
+md-5 = { version = "0.11.0", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 # Constant-time comparison of ids and codes.

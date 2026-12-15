@@ -21,6 +21,11 @@ fn an_id_and_a_digest_are_text() {
         serde_json::from_str::<Digest>("\"sha512\"").unwrap(),
         Digest::Sha512
     );
-    assert!(serde_json::from_str::<Digest>("\"md5\"").is_err());
+    assert_eq!(
+        serde_json::from_str::<Digest>("\"md5\"").unwrap(),
+        Digest::Md5
+    );
+    // An id is read with the default allowed digests, which leave MD5 out.
+    assert!(serde_json::from_str::<PeerId>(&format!("\"md5:{}\"", "ab".repeat(16))).is_err());
     assert!(serde_json::from_str::<PeerId>("\"sha256:zz\"").is_err());
 }
