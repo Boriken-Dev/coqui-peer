@@ -55,7 +55,7 @@ hmac = { version = "0.13", default-features = false, optional = true }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"], optional = true }
 
 # The channel contract and framing, behind `coqui-transport`. It never depends on this crate.
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "518f6b692f6e89fa2a22a6960c10b20984081a1f", optional = true }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", optional = true }
 
 [dev-dependencies]
 # Temporary store directories.
