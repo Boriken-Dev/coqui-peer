@@ -311,6 +311,7 @@ pub struct coqui_peer::storage::Folder
 impl coqui_peer::storage::Folder
 pub fn coqui_peer::storage::Folder::at(impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn coqui_peer::storage::Folder::of_file(impl core::convert::AsRef<std::path::Path>) -> core::io::error::Result<(Self, alloc::string::String)>
+pub fn coqui_peer::storage::Folder::owner_only(self) -> Self
 impl coqui_peer::storage::Storage for coqui_peer::storage::Folder
 pub fn coqui_peer::storage::Folder::create(&self, &str, &[u8], coqui_peer::storage::Access) -> core::io::error::Result<bool>
 pub fn coqui_peer::storage::Folder::list(&self, &str) -> core::io::error::Result<alloc::vec::Vec<alloc::string::String>>

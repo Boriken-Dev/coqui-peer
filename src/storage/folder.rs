@@ -13,8 +13,9 @@ use crate::file;
 ///
 /// - A record is written whole to a temporary file beside its own, synced, and given its name:
 ///   a crash or a concurrent writer leaves no part of one.
-/// - [`Access::OwnerOnly`] is mode `0600` on Unix. On Windows a file inherits its directory's
-///   access control list, whichever the access.
+/// - [`Access::OwnerOnly`] is mode `0600` on Unix, and [`owner_only`](Folder::owner_only) makes every
+///   record so and checks it. On Windows a file inherits its directory's access control list,
+///   whichever the access.
 /// - Nothing is created until a record is written or a lock taken; the directories are then.
 /// - [`lock`](Storage::lock) locks an empty file of that name, which stays; `None` where the file
 ///   system has no locks.
@@ -26,6 +27,7 @@ use crate::file;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
     directory: PathBuf,
+    owner_only: bool,
 }
 
 impl Folder {
@@ -33,6 +35,26 @@ impl Folder {
     pub fn at(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            owner_only: false,
+        }
+    }
+
+    /// This storage holding secrets alone: every record is written [`Access::OwnerOnly`], and on
+    /// Unix a [`read`](Storage::read) refuses a file that group or others can read, with
+    /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), as OpenSSH refuses such a key. For a
+    /// key file that somebody else may have put there.
+    #[must_use]
+    pub fn owner_only(mut self) -> Self {
+        self.owner_only = true;
+        self
+    }
+
+    /// What a record is written with when `access` is asked for.
+    fn access(&self, access: Access) -> Access {
+        if self.owner_only {
+            Access::OwnerOnly
+        } else {
+            access
         }
     }
 
@@ -116,9 +138,23 @@ fn not_a_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn contents(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+/// What the file holds; with `owner_only`, unless group or others can read it.
+fn contents(path: &Path, owner_only: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut file = file::retried(|| fs::File::open(path))?;
-    let length = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o044 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the file can be read by others than its owner",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = owner_only;
+    let length = usize::try_from(metadata.len()).unwrap_or(0);
     // Room to spare, so that reading does not move the bytes and leave a copy that is not zeroed.
     let mut contents = Zeroizing::new(Vec::with_capacity(length.saturating_add(64)));
     file.read_to_end(&mut contents)?;
@@ -129,7 +165,7 @@ impl Storage for Folder {
     fn read(&self, name: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let path = self.path(name)?;
         not_a_directory(&path)?;
-        found(contents(&path))
+        found(contents(&path, self.owner_only))
     }
 
     fn create(&self, name: &str, contents: &[u8], access: Access) -> io::Result<bool> {
@@ -139,7 +175,7 @@ impl Storage for Folder {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        match file::write_new(&path, contents, access) {
+        match file::write_new(&path, contents, self.access(access)) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(error) => Err(error),
@@ -147,7 +183,7 @@ impl Storage for Folder {
     }
 
     fn replace(&self, name: &str, contents: &[u8], access: Access) -> io::Result<()> {
-        file::replace(&self.path(name)?, contents, access)
+        file::replace(&self.path(name)?, contents, self.access(access))
     }
 
     fn take(&self, name: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -158,7 +194,7 @@ impl Storage for Folder {
         if found(file::retried(|| fs::rename(&path, &claimed)))?.is_none() {
             return Ok(None);
         }
-        let read = contents(&claimed);
+        let read = contents(&claimed, false);
         // Removing the claimed file decides the claim. A rename is not enough: on Windows a taker
         // that opened the file before another moved it can still move it again, but a file is
         // removed only once.

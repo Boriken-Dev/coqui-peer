@@ -125,6 +125,45 @@ fn an_owner_only_record_is_mode_0600() -> io::Result<()> {
 }
 
 #[test]
+fn a_folder_of_secrets_reads_what_it_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = Folder::at(directory.path()).owner_only();
+    assert!(folder.create("key", b"key", Access::Default).unwrap());
+    assert_eq!(folder.read("key").unwrap().unwrap()[..], b"key"[..]);
+    folder.replace("key", b"new", Access::Default).unwrap();
+    assert_eq!(folder.read("key").unwrap().unwrap()[..], b"new"[..]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_of_secrets_refuses_a_file_others_can_read() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("key");
+    let folder = Folder::at(directory.path());
+    let secrets = folder.clone().owner_only();
+    fs::write(&path, b"key")?;
+    for (mode, readable) in [
+        (0o644, false),
+        (0o640, false),
+        (0o604, false),
+        (0o600, true),
+        (0o400, true),
+    ] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        assert!(folder.read("key")?.is_some());
+        match secrets.read("key") {
+            Ok(record) => assert!(readable && record.is_some(), "{mode:o}"),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert!(!readable, "{mode:o}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_where_a_directory_belongs_is_an_error_and_not_a_record() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("file");
