@@ -28,6 +28,10 @@ tokio = ["dep:tokio"]
 pin = ["dep:spake2", "dep:hkdf", "dep:hmac", "dep:rand_core"]
 # `transport`: `PeerFrame` as a coqui-transport codec, and a coqui-transport channel as a `MessageTransport`.
 coqui-transport = ["dep:coqui-transport"]
+# `storage::Folder`: the storage in files. Without it the crate does not touch the file system.
+folder = []
+# `storage::rules`: every guarantee of the `Storage` trait as a test, for an application's own storage.
+storage-rules = []
 
 [dependencies]
 # Hex, base32 and the base64 of PEM.

@@ -1,22 +1,14 @@
 //! Whole-file writes that a crash or a concurrent writer cannot leave half done: the contents
 //! go to a temporary file beside the target, are synced, and only then take the target's name.
+//! An [`Access::OwnerOnly`] file is mode `0600` on Unix; on Windows a file inherits its
+//! directory's access control list.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Who may read a file written here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[non_exhaustive]
-pub enum Access {
-    /// What the process's defaults give a new file.
-    #[default]
-    Default,
-    /// The owner alone: mode `0600` on Unix. On Windows the file inherits its directory's
-    /// access control list, as with `Default`.
-    OwnerOnly,
-}
+pub use crate::storage::Access;
 
 /// Writes `contents` to `path` unless a file is there, atomically: a hard link from a synced
 /// temporary file, which fails when `path` exists, so an existing file is never replaced and
@@ -97,8 +89,8 @@ pub(crate) fn lock(file: &fs::File) -> io::Result<()> {
 /// Runs `operation`, and on Windows runs it again while it fails with `PermissionDenied`, for
 /// up to about a second: a file another handle holds open without delete sharing (a scanner
 /// that opens a file just written, a concurrent rename of it) cannot be renamed, linked or
-/// removed meanwhile, and the call fails with `ERROR_ACCESS_DENIED`.
-pub(crate) fn retried(mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+/// removed meanwhile, nor can one that is being removed be opened, and the call fails with `ERROR_ACCESS_DENIED`.
+pub(crate) fn retried<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut wait = core::time::Duration::from_millis(2);
     loop {
         match operation() {

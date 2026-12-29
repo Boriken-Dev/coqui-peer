@@ -1,0 +1,294 @@
+//! `Folder`: a storage in files, which processes share.
+#![cfg(feature = "folder")]
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use coqui_peer::storage::{Access, Folder, Storage};
+
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("readable")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(feature = "storage-rules")]
+#[test]
+fn a_folder_keeps_the_rules() {
+    let directory = tempfile::tempdir().unwrap();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    coqui_peer::storage::rules::check(|| {
+        let folder = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Folder::at(directory.path().join(folder.to_string()))
+    });
+}
+
+#[test]
+fn a_record_is_the_file_of_its_name_and_nothing_else_is_written() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = Folder::at(directory.path().join("a/b"));
+    assert!(folder.read("section/x.pem")?.is_none());
+    assert!(folder.take("section/x.pem")?.is_none());
+    assert!(folder.list("section")?.is_empty());
+    assert!(
+        names(directory.path()).is_empty(),
+        "reading creates nothing"
+    );
+
+    assert!(folder.create("section/x.pem", b"first", Access::OwnerOnly)?);
+    assert!(!folder.create("section/x.pem", b"second", Access::Default)?);
+    let section = directory.path().join("a/b/section");
+    assert_eq!(fs::read(section.join("x.pem"))?, b"first");
+    // No temporary file is left behind, whichever way a write ends.
+    assert_eq!(names(&section), ["x.pem"]);
+    folder.replace("section/x.pem", b"third", Access::Default)?;
+    assert_eq!(fs::read(section.join("x.pem"))?, b"third");
+    assert_eq!(names(&section), ["x.pem"]);
+    assert!(folder.take("section/x.pem")?.is_some());
+    assert!(names(&section).is_empty());
+    Ok(())
+}
+
+#[test]
+fn of_concurrent_writers_exactly_one_wins() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = Folder::at(directory.path());
+    let start = Arc::new(Barrier::new(8));
+    let writers: Vec<_> = (0..8u8)
+        .map(|writer| {
+            let (folder, start) = (folder.clone(), Arc::clone(&start));
+            thread::spawn(move || {
+                start.wait();
+                folder.create("once", &[writer], Access::Default)
+            })
+        })
+        .collect();
+    let wins = writers
+        .into_iter()
+        .map(|writer| writer.join())
+        .filter(|won| matches!(won, Ok(Ok(true))))
+        .count();
+    assert_eq!(wins, 1);
+    assert_eq!(names(directory.path()), ["once"]);
+    Ok(())
+}
+
+#[test]
+fn many_writes_in_one_instant_get_their_own_temporary_files() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = Folder::at(directory.path());
+    for index in 0..200 {
+        assert!(folder.create(&index.to_string(), b"x", Access::Default)?);
+    }
+    assert_eq!(names(directory.path()).len(), 200);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_owner_only_record_is_mode_0600() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir()?;
+    let folder = Folder::at(directory.path());
+    let mode = |name: &str| -> io::Result<u32> {
+        Ok(fs::metadata(directory.path().join(name))?
+            .permissions()
+            .mode()
+            & 0o777)
+    };
+    folder.create("created", b"key", Access::OwnerOnly)?;
+    assert_eq!(mode("created")?, 0o600);
+    folder.replace("created", b"key", Access::OwnerOnly)?;
+    assert_eq!(mode("created")?, 0o600);
+    folder.replace("replaced", b"key", Access::OwnerOnly)?;
+    assert_eq!(mode("replaced")?, 0o600);
+    Ok(())
+}
+
+#[test]
+fn a_file_where_a_directory_belongs_is_an_error_and_not_a_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let folder = Folder::at(&file);
+    for name in ["x", "section/x"] {
+        assert!(folder.create(name, b"x", Access::Default).is_err());
+        assert!(folder.replace(name, b"x", Access::Default).is_err());
+    }
+}
+
+#[test]
+fn a_directory_in_a_records_place_is_an_error_and_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = Folder::at(directory.path());
+    fs::create_dir_all(directory.path().join("section/x")).unwrap();
+    assert!(folder.read("section/x").is_err());
+    assert!(folder.take("section/x").is_err());
+    assert_eq!(names(&directory.path().join("section")), ["x"]);
+}
+
+#[test]
+fn a_temporary_file_a_crash_left_is_no_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = Folder::at(directory.path());
+    let left = "x.pem.4242.1800000000000000000.7.tmp";
+    fs::create_dir(directory.path().join("section")).unwrap();
+    for name in [left, "x.pem", "7.tmp", "x.1.2.tmp"] {
+        fs::write(directory.path().join("section").join(name), b"x").unwrap();
+    }
+    let mut listed = folder.list("section").unwrap();
+    listed.sort();
+    assert_eq!(listed, ["7.tmp", "x.1.2.tmp", "x.pem"]);
+    let error = folder.read(&format!("section/{left}")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_key_file_a_user_names_is_a_folder_and_a_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keys/host.pem");
+    let (folder, name) = Folder::of_file(&path).unwrap();
+    assert_eq!(folder, Folder::at(directory.path().join("keys")));
+    assert_eq!(name, "host.pem");
+    folder.create(&name, b"key", Access::OwnerOnly).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"key");
+
+    let here = Folder::of_file("host.pem").unwrap();
+    assert_eq!(here, (Folder::at("."), "host.pem".to_owned()));
+    for path in ["", "/", "..", "keys/.."] {
+        let error = Folder::of_file(path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+    }
+}
+
+/// What another process running this test binary does, when a test starts one: see [`start`].
+mod another {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+    use coqui_peer::storage::{Access, Folder, Storage};
+
+    const FOLDER: &str = "COQUI_PEER_TEST_FOLDER";
+    const ANSWER: &str = "answer: ";
+
+    /// A process that does what it is told, line by line, on the folder it was given.
+    pub struct Process {
+        child: Child,
+        say: ChildStdin,
+        hear: BufReader<ChildStdout>,
+    }
+
+    impl Process {
+        pub fn start(folder: &std::path::Path) -> Self {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["another::process", "--exact", "--ignored", "--nocapture"])
+                .env(FOLDER, folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let say = child.stdin.take().unwrap();
+            let hear = BufReader::new(child.stdout.take().unwrap());
+            let mut process = Self { child, say, hear };
+            assert_eq!(process.ask("ready"), "ready");
+            process
+        }
+
+        pub fn say(&mut self, what: &str) {
+            writeln!(self.say, "{what}").unwrap();
+        }
+
+        pub fn hear(&mut self) -> String {
+            loop {
+                let mut line = String::new();
+                assert_ne!(self.hear.read_line(&mut line).unwrap(), 0, "it ended");
+                // The test harness writes to the same output, and may leave its line open.
+                if let Some((_, answer)) = line.split_once(ANSWER) {
+                    return answer.trim_end().to_owned();
+                }
+            }
+        }
+
+        pub fn ask(&mut self, what: &str) -> String {
+            self.say(what);
+            self.hear()
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The rounds in which this process creates or takes the record, separated by spaces.
+    pub fn win(folder: &Folder, what: &str, rounds: usize) -> String {
+        let mut won = Vec::new();
+        for round in 0..rounds {
+            let name = format!("race/{round}");
+            let mine = match what {
+                "create" => folder.create(&name, b"x", Access::Default).unwrap(),
+                "take" => folder.take(&name).unwrap().is_some(),
+                _ => panic!("{what}?"),
+            };
+            if mine {
+                won.push(round.to_string());
+            }
+        }
+        won.join(" ")
+    }
+
+    #[test]
+    #[ignore = "what the other tests start as a process of its own"]
+    fn process() {
+        let Some(folder) = std::env::var_os(FOLDER).map(Folder::at) else {
+            return;
+        };
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let words: Vec<&str> = line.split(' ').collect();
+            let answer = match words[..] {
+                ["ready"] => "ready".to_owned(),
+                [what, rounds] => win(&folder, what, rounds.parse().unwrap()),
+                _ => panic!("{line}?"),
+            };
+            println!("{ANSWER}{answer}");
+        }
+    }
+}
+
+#[test]
+fn of_concurrent_processes_one_creates_and_one_takes() {
+    const ROUNDS: usize = 100;
+    let directory = tempfile::tempdir().unwrap();
+    let folder = Folder::at(directory.path());
+    let mut other = another::Process::start(directory.path());
+    let mut both_won = 0;
+    for what in ["create", "take"] {
+        other.say(&format!("{what} {ROUNDS}"));
+        let mine = another::win(&folder, what, ROUNDS);
+        let theirs = other.hear();
+        let mut won: Vec<usize> = mine
+            .split_whitespace()
+            .chain(theirs.split_whitespace())
+            .map(|round| round.parse().unwrap())
+            .collect();
+        won.sort_unstable();
+        assert_eq!(won, (0..ROUNDS).collect::<Vec<_>>(), "{what}: one each");
+        both_won += usize::from(!mine.is_empty() && !theirs.is_empty());
+    }
+    assert!(both_won > 0, "the processes never ran at the same time");
+}

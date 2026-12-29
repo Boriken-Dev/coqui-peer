@@ -24,6 +24,7 @@ pub mod pair;
 pub mod pem;
 pub mod prelude;
 mod random;
+pub mod storage;
 mod store;
 #[cfg(feature = "coqui-transport")]
 pub mod transport;
