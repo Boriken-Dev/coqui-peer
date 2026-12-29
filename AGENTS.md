@@ -131,7 +131,7 @@ let store = TrustStore::open(Folder::at(state_dir.join("peers")));
   gone, but nobody else got it. The `io::Error` reaches the caller unchanged (kind, text, source), inside `Error::Io` or as
   `read_or_create`'s `E`; `Error`'s own `Display` is one general clause, so show the error inside it.
 - `lock` holds back only whoever locks the same name, no read or write; the name is not a record's, and a thread that holds it
-  does not ask again.
+  does not ask again. Implement it where processes share the storage: `TrustStore::remove` needs it to hold between them.
 - **Synchronous**, because `is_accepted` runs inside a TLS verifier. A host whose database is asynchronous keeps a copy in
   memory and writes changes through, or implements `pair::PairingStore` and answers its verifier itself.
 - **`read_or_create`** is how a method crate's `open_or_create` keeps an identity: the record, or what `make` gives once
@@ -172,7 +172,7 @@ impl TrustStore {
     pub fn waiting_key(&self, id: &PeerId) -> Option<KeyMaterial>;
     pub fn accept(&self, id: &PeerId) -> Result<(), Error>;             // waiting -> accepted
     pub fn accept_key(&self, key: &KeyMaterial) -> Result<PeerId, Error>;   // a retired key: current again
-    pub fn remove(&self, id: &PeerId) -> Result<bool, Error>;         // also its pending successor
+    pub fn remove(&self, id: &PeerId) -> Result<Vec<PeerId>, Error>;  // the peer: also the keys an open rotation links to it
     pub fn is_accepted(&self, id: &PeerId) -> bool;                   // false from Retires on
     pub fn record_waiting(&self, key: &KeyMaterial, source: Option<SocketAddr>);
     // invitations
@@ -185,6 +185,7 @@ impl TrustStore {
     pub fn successor_key(&self, new: &PeerId) -> Option<KeyMaterial>;
     pub fn prove_successor(&self, new: &PeerId) -> Result<(), Error>;        // records Proven:
     pub fn promote_successor(&self, new: &PeerId) -> Result<PeerId, Error>; // returns old; needs a proof
+    pub fn retire_now(&self, old: &PeerId) -> Result<(), Error>;      // a retiring key off at once, its successor stays
     pub fn successors(&self) -> Result<Vec<Successor>, Error>;
     pub fn retiring(&self) -> Result<Vec<Retiring>, Error>;
     pub fn take_rotation_events(&self) -> Vec<RotationEvent>;
@@ -206,9 +207,26 @@ pub struct Random;   // Clone; Random::from_fn(|&mut [u8]| -> Result<(), Error>)
 **What it asks of the storage.** Every answer reads the storage, so what another process accepted or removed holds from the
 next question on. A record that does not parse, or whose key does not hash to its name, is not trusted. A storage that fails
 accepts nobody: `is_accepted` is `false`, the `*_key` readers `None`, `record_waiting` records nothing, and every method that
-returns a `Result` gives `Error::Io` (a list skips a record it cannot read). Two processes that change one accepted peer at
-the same moment are not ordered: a `remove` during an `announce_successor` or `promote_successor` of the same key can be
-written over, so remove again if `accepted()` still lists it.
+returns a `Result` gives `Error::Io` (a list skips a record it cannot read).
+
+**Who changes who is accepted, one at a time.** `accept`, `accept_key`, `remove`, `retire_now`, `announce_successor`,
+`prove_successor` and `promote_successor` read and write under one lock: a mutex the clones of a store share, then the
+storage's lock on `accepted.lock`, never together with `waiting.lock`. `is_accepted`, the `*_key` readers and the lists take
+no lock. Where the storage cannot lock (`None`) the mutex still orders the clones of a store, and nothing orders processes, or
+stores opened apart. When taking the lock fails, `remove` goes on without it and the others return the error.
+
+**Removing a peer.** Once `remove(id)` has returned, nothing the peer began before leaves it accepted, under this key or a
+successor's. It takes `id`, accepted, waiting or pending, and every key linked to it by a rotation that is still open,
+following the links until there are none left: the pending successor; the promoted successor of a key that is retiring, not
+yet past its time; and the predecessor of a promoted successor while it is still retiring, which would let the peer back in
+until its time. It returns the ids it took, `id` first when it was there and none when there was nothing: end the live
+sessions of each. Removing a pending successor leaves the key that announced it. A key past its retirement time is only a
+record: removing it takes that record alone and never the successor, a peer of its own since. An `accept_key` that comes after
+the `remove` accepts the key: that is a new pairing. On `Error::Io` the other records are removed all the same: call it again
+with the same `id` to finish, and end every session whose peer `is_accepted` no longer names, since an error does not say
+which ids went. Only between processes whose storage cannot lock, or fails to, can a change another process is
+making at that moment still write the peer back: remove it again if `accepted()` still lists it. To cut a retiring key off
+early and keep the new one, call `retire_now(old)`: `NotAccepted` unless `old` is retiring.
 
 **Key-proof contract (every method must meet it).** `record_waiting` is called only after the
 peer proved, inside the handshake, that it holds the private key of the key it presented. A
@@ -326,7 +344,7 @@ own. Promotion accepts `new` and gives `old` `Retires: now + retire_after`; from
 `is_accepted(old)`, `accepted_key(old)` and `accepted()` drop it. `retire_after` zero cuts the
 old key off at once (connections still on it fail their next handshake); a longer one keeps a
 possibly stolen old key usable that much longer. `successor_key(new)` is `Some` only while `old`
-is accepted, not retiring and names `new`. `remove(old)` deletes its pending successor. Events
+is accepted, not retiring and names `new`. `remove` of either key takes both until `old`'s time (above). Events
 are returned, not reported: `take_rotation_events` drains this process's queue (at most 1024,
 oldest dropped); `successors()` and `retiring()` read the stored state.
 
@@ -648,8 +666,9 @@ For other languages, and for whoever looks into the storage. UTF-8, LF. The name
 (no `sha256:` prefix: `:` is not valid in Windows file names); `invitations/` holds
 `<64 lowercase hex>.inv`, named by the SHA-256 of the secret. A revoked invitation leaves
 `<64 lowercase hex>.revoked` (empty), which refuses redemptions still in flight.
-Where the queue replaces at its total, a lock on the name `waiting.lock` (in a `Folder` an empty file)
-covers counting, removing and writing `waiting/`. A key record
+A lock on the name `accepted.lock` (in a `Folder` an empty file) covers reading and changing `accepted/` and `successors/`, and
+accepting out of `waiting/`; where the queue replaces at its total, one on `waiting.lock` covers counting, removing and
+writing `waiting/`. A key record
 is header lines, then one PEM block:
 
 ```text
@@ -659,7 +678,7 @@ Predecessor: <64 hex>         successors/ only: the accepted key that announced 
 Proven: 1800000000            successors/ only, optional: unix seconds of the first proof
 Method: tls                   the method name
 Successor: <64 hex>           accepted only, optional: announced (pending) or promoted successor
-Retires: 1800086400           accepted only, optional: unix seconds; refused from then on
+Retires: 1800086400           accepted only, optional: unix seconds; refused from then on. 0: a removal that did not finish
 -----BEGIN CERTIFICATE-----   the label the method chose
 ...base64 of the key bytes, 64-character lines...
 -----END CERTIFICATE-----

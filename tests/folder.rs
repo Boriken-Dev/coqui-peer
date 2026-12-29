@@ -1,6 +1,8 @@
 //! `Folder`: a storage in files, which processes share.
 #![cfg(feature = "folder")]
 
+mod common;
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -183,8 +185,12 @@ mod another {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+    use std::sync::Arc;
+
     use coqui_peer::TrustStore;
     use coqui_peer::storage::{Access, Folder, Storage};
+
+    use super::common::Watched;
 
     const FOLDER: &str = "COQUI_PEER_TEST_FOLDER";
     const ANSWER: &str = "answer: ";
@@ -275,6 +281,24 @@ mod another {
                 ["ready"] => "ready".to_owned(),
                 ["accept", seed] => done(store.accept(&super::key(seed.parse().unwrap()).id())),
                 ["remove", seed] => done(store.remove(&super::key(seed.parse().unwrap()).id())),
+                // It says when it asks for the lock, and then what came of it.
+                ["remove-asking", seed] => {
+                    let folder: Arc<dyn Storage> = Arc::new(folder.clone());
+                    let asking = Watched::arc(&folder, |operation, _| {
+                        if operation == "lock" {
+                            println!("{ANSWER}asks");
+                        }
+                        Ok(())
+                    });
+                    let id = super::key(seed.parse().unwrap()).id();
+                    done(
+                        TrustStore::builder()
+                            .shared_storage(asking)
+                            .build()
+                            .unwrap()
+                            .remove(&id),
+                    )
+                }
                 [what, rounds] => win(&folder, what, rounds.parse().unwrap()),
                 _ => panic!("{line}?"),
             };
@@ -304,6 +328,45 @@ fn of_concurrent_processes_one_creates_and_one_takes() {
         both_won += usize::from(!mine.is_empty() && !theirs.is_empty());
     }
     assert!(both_won > 0, "the processes never ran at the same time");
+}
+
+#[test]
+fn a_peer_another_process_removes_does_not_come_back_by_announcing() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder: Arc<dyn Storage> = Arc::new(Folder::at(directory.path()));
+    let (peer, successor) = (key(1), key(2));
+    let accepted = format!("accepted/{}.pem", peer.id().hex());
+    let (there, arrived) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    // Held between reading that the peer is accepted and writing that it has a successor.
+    let holding = common::Watched::arc(&folder, move |operation, name| {
+        if operation == "replace" && name == accepted {
+            let _ = there.send(());
+            let _ = wait.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    let store = TrustStore::builder()
+        .shared_storage(holding)
+        .build()
+        .unwrap();
+    store.accept_key(&peer).unwrap();
+    let mut other = another::Process::start(directory.path());
+    thread::scope(|scope| {
+        let announced = scope.spawn(|| store.announce_successor(&peer.id(), &successor));
+        arrived.recv().unwrap();
+        other.say("remove-asking 1");
+        let first = other.hear();
+        go.send(()).unwrap();
+        announced.join().unwrap().unwrap();
+        assert_eq!(first, "asks");
+    });
+    assert_eq!(other.hear(), "done");
+    assert!(!store.is_accepted(&peer.id()));
+    assert!(store.accepted().unwrap().is_empty());
+    assert!(folder.list("accepted").unwrap().is_empty());
+    assert!(folder.list("successors").unwrap().is_empty());
 }
 
 #[test]

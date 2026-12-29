@@ -166,6 +166,11 @@ pub trait Storage: Send + Sync {
     /// returned value is dropped; `None`, the default, where the storage cannot. The lock holds no
     /// read or write back, and `name` is not a record's. A thread that holds it does not ask again.
     ///
+    /// A storage that processes share needs it: with it a peer that is removed cannot be written back by
+    /// a rotation another process is recording at that moment ([`TrustStore::remove`]).
+    ///
+    /// [`TrustStore::remove`]: crate::TrustStore::remove
+    ///
     /// # Errors
     ///
     /// The storage's own.

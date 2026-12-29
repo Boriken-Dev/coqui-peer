@@ -126,7 +126,10 @@ mod folder {
         store.invite(&random, options, "kitchen tablet").unwrap();
     }
 
-    /// Every file under `root`, as paths relative to it, sorted.
+    /// The file the store locks, which is no record.
+    const LOCK: &str = "peers/accepted.lock";
+
+    /// Every record under `root`, as paths relative to it, sorted.
     fn files(root: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let mut pending = vec![root.to_owned()];
@@ -140,6 +143,7 @@ mod folder {
                 }
             }
         }
+        found.retain(|path| path != Path::new(LOCK));
         found.sort();
         found
     }
@@ -150,6 +154,7 @@ mod folder {
         let target = vectors().join("store");
         let _ = fs::remove_dir_all(&target);
         write_store(&target);
+        fs::remove_file(target.join(LOCK)).unwrap();
     }
 
     #[test]

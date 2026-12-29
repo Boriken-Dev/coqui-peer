@@ -25,8 +25,10 @@ does not hash to its name, is not trusted, and a storage that fails accepts nobo
 | `storage::Folder` (feature `folder`) | files; processes may share the folder |
 
 Processes that share a storage (a running host, and a command that accepts or removes a peer) see each other's writes at
-the next question, since the store keeps no answer in memory. The trait is synchronous, as the TLS verifier that asks it
-is. A host with an asynchronous database keeps a copy in memory, or implements `pair::PairingStore` itself.
+the next question, since the store keeps no answer in memory. Give such a storage a `lock`: under it a peer that is
+removed cannot write itself back by rotating its key in another process at that moment. The trait is synchronous, as the
+TLS verifier that asks it is. A host with an asynchronous database keeps a copy in memory, or implements
+`pair::PairingStore` itself.
 
 ## The waiting list
 

@@ -89,7 +89,7 @@ fn pairing_moves_a_waiting_peer_to_accepted(new: New) {
         store.accept(&peer.id()),
         Err(Error::AlreadyAccepted)
     ));
-    assert!(store.remove(&peer.id()).unwrap());
+    assert_eq!(store.remove(&peer.id()).unwrap(), [peer.id()]);
     assert!(!store.is_accepted(&peer.id()));
     assert!(matches!(store.accept(&peer.id()), Err(Error::NotWaiting)));
 }
@@ -643,7 +643,7 @@ fn removing_a_key_drops_its_pending_successor(new: New) {
     let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
     store.announce_successor(&old.id(), &next).unwrap();
-    assert!(store.remove(&old.id()).unwrap());
+    assert_eq!(store.remove(&old.id()).unwrap(), [old.id(), next.id()]);
     assert!(store.successor_key(&next.id()).is_none());
     assert!(store.successors().unwrap().is_empty());
     let name = format!("successors/{}.pem", next.id().hex());

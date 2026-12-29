@@ -37,6 +37,7 @@ rotation, and a sans-IO handshake trait. A method lives in a crate of its own;
   with the `tokio` feature. One length-prefixed frame format for every message.
 - **`Storage`**: the trait an application implements to keep identities and trust where it wants them; in memory and
   in files (feature `folder`) come with the crate, and so do its rules as a test (feature `storage-rules`).
+- Removing a peer removes the keys it rotates between too, whatever it is doing at that moment.
 - Plain data and no process-wide state; nothing reads an environment variable, or a file unless
   you give the store a `Folder`.
 
@@ -98,7 +99,7 @@ let store = coqui_peer::TrustStore::open(Records {});
 ```
 
 `storage::rules::check` (feature `storage-rules`) runs every guarantee of the trait, races included, against it from a
-test. Two storages come with the crate: `storage::Memory`, and `storage::Folder` (feature `folder`), which keeps files.
+test. One that processes share implements `lock` too. Two storages come with the crate: `storage::Memory`, and `storage::Folder` (feature `folder`), which keeps files.
 
 Over any of them, record a peer that has proved its key, and let the operator accept it:
 

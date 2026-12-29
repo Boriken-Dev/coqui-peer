@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::fmt;
@@ -5,7 +6,7 @@ use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use core::str::FromStr;
 use core::time::Duration;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
@@ -46,6 +47,13 @@ const INVITATIONS: &str = "invitations";
 
 /// The name whoever replaces waiting records locks.
 const WAITING_LOCK: &str = "waiting.lock";
+
+/// The name whoever changes who is accepted, or announced as a successor, locks.
+const ACCEPTED_LOCK: &str = "accepted.lock";
+
+/// The `Retires:` of a key whose removal could not finish: refused, since 1970 is past, and still
+/// naming the successor that is to go with it.
+const REMOVED: u64 = 0;
 
 /// Bounds on the waiting queue.
 ///
@@ -365,8 +373,12 @@ pub enum RotationEvent {
 /// ([`announce_successor`](TrustStore::announce_successor)). The first time the peer proves B
 /// in a handshake, the method [`promote_successor`](TrustStore::promote_successor)s it, unless
 /// [`RotationOptions::require_approval`] leaves that to the caller; A is then accepted until
-/// [`RotationOptions::retire_after`] has passed, and refused from then on. Removing A removes
-/// its pending successor. Each step is queued as a [`RotationEvent`].
+/// [`RotationOptions::retire_after`] has passed, and refused from then on. Each step is queued as a
+/// [`RotationEvent`].
+///
+/// Until that time A and B are one peer: [`remove`](TrustStore::remove) of either takes both, so
+/// that a peer cannot stay by rotating. [`retire_now`](TrustStore::retire_now) cuts A off early
+/// and keeps B.
 ///
 /// # Key material and methods
 ///
@@ -397,14 +409,39 @@ pub enum RotationEvent {
 /// seconds>`, `Uses: <count>` and, when not empty, `Label: <text>`; it never holds the
 /// secret. A key record without a `Method:` line, or named otherwise, is not read. Accepting moves
 /// a record from `waiting/` to `accepted/`, rewritten without the `Source:` and `Since:` lines.
-/// `waiting.lock` is the name whoever replaces waiting records [locks](Storage::lock).
+/// `Retires: 0` is a key whose removal could not finish: it is refused, and removing it again
+/// follows its `Successor:`. `accepted.lock` is the name whoever changes `accepted/` or
+/// `successors/` [locks](Storage::lock), and `waiting.lock` whoever replaces waiting records.
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     storage: Arc<dyn Storage>,
     waiting: Arc<Mutex<WaitingQueue>>,
     events: Arc<Mutex<VecDeque<RotationEvent>>>,
+    /// Held by whoever changes who is accepted or announced, from the first read that decides to
+    /// the last write.
+    changes: Arc<Mutex<()>>,
     clock: Clock,
     rotation: RotationOptions,
+}
+
+/// The right to change who is accepted or announced, until dropped.
+struct Changing<'a> {
+    // In this order: the storage's lock is given back before the process's.
+    _storage: Option<Box<dyn Send>>,
+    _process: MutexGuard<'a, ()>,
+}
+
+/// A key [`TrustStore::remove`] takes.
+struct Going {
+    id: PeerId,
+    /// Which of the keys found before it led to it.
+    found_from: Option<usize>,
+    /// The accepted record, when it names a successor that goes too.
+    links: Option<Entry>,
+    /// The accepted record cannot be read, so nobody knows whom it names: it stays.
+    unread: bool,
+    /// Every key that is found from this one is known and gone.
+    finished: bool,
 }
 
 /// What a key record holds.
@@ -469,6 +506,7 @@ impl From<TrustStoreParts> for TrustStore {
                 parts.settings.waiting,
             ))),
             events: Arc::default(),
+            changes: Arc::default(),
             clock: parts.clock.unwrap_or_default(),
             rotation: parts.settings.rotation,
         }
@@ -547,8 +585,23 @@ impl TrustStore {
         self.reconfigured(|current| current.waiting = settings)
     }
 
+    /// Waits until nobody else, here or in a process sharing the storage, changes who is accepted.
+    /// Never held together with the lock on `waiting.lock`.
+    fn changing(&self) -> Result<Changing<'_>, Error> {
+        let process = self.changing_here();
+        Ok(Changing {
+            _storage: self.storage.lock(ACCEPTED_LOCK)?,
+            _process: process,
+        })
+    }
+
+    /// [`changing`](Self::changing) between the threads of this process alone.
+    fn changing_here(&self) -> MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The waiting queue's bounds and what this process recorded.
-    fn queue(&self) -> std::sync::MutexGuard<'_, WaitingQueue> {
+    fn queue(&self) -> MutexGuard<'_, WaitingQueue> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -632,6 +685,7 @@ impl TrustStore {
     /// [`Error::NotWaiting`], [`Error::AlreadyAccepted`], [`Error::Material`] when the stored key
     /// does not hash to the name, or [`Error::Io`] when the storage fails.
     pub fn accept(&self, id: &PeerId) -> Result<(), Error> {
+        let _changing = self.changing()?;
         if self.is_accepted(id) {
             return Err(Error::AlreadyAccepted);
         }
@@ -656,39 +710,241 @@ impl TrustStore {
     pub fn accept_key(&self, key: &KeyMaterial) -> Result<PeerId, Error> {
         key.check()?;
         let id = key.id();
+        let _changing = self.changing()?;
         self.write_current(key)?;
         let _ = self.storage.take(&key_name(WAITING, &id));
         Ok(id)
     }
 
-    /// Removes an accepted, waiting or pending-successor peer, and the pending successor an
-    /// accepted one announced; `true` when something was removed.
+    /// Removes a peer: `id`, accepted, waiting or a pending successor, and every key linked to it by
+    /// a rotation that is still open. Returns the ids that were taken, `id` first when it was there,
+    /// and none when there was nothing, so that a host can end the sessions of each.
+    ///
+    /// The links are followed until there are none left:
+    ///
+    /// - the pending successor a key announced;
+    /// - the promoted successor of a key that is retiring, not yet past its time;
+    /// - the predecessor of a promoted successor, while it is still retiring: it would let the peer
+    ///   back in until its time.
+    ///
+    /// Removing a pending successor leaves the key that announced it. A key past its retirement
+    /// time is only a record: removing it takes that record alone and never the successor, which
+    /// has been a peer of its own since. To cut a retiring key off early and keep the new one, call
+    /// [`retire_now`](Self::retire_now).
+    ///
+    /// **Once it has returned, nothing the peer began before leaves the peer accepted**, under this
+    /// key or a successor's: an [`announce_successor`](Self::announce_successor),
+    /// [`prove_successor`](Self::prove_successor), [`promote_successor`](Self::promote_successor)
+    /// or [`accept`](Self::accept) at the same moment comes before it, and what it wrote is removed,
+    /// or after it, and finds nobody. An [`accept_key`](Self::accept_key) that comes after it
+    /// accepts the key: that is a new pairing. This always holds within the process, for the clones
+    /// of a store, and between processes, or stores opened apart, where the storage can
+    /// [lock](Storage::lock). Where it cannot, or its lock fails (the removal then goes on without
+    /// it), a change another process is making at that moment can still write the peer back: look
+    /// at [`accepted`](Self::accepted), and remove it again.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when a record cannot be removed; the others are removed all the same.
-    pub fn remove(&self, id: &PeerId) -> Result<bool, Error> {
-        let successor = self.read(ACCEPTED, id).and_then(|entry| entry.successor);
-        let mut removed = false;
+    /// [`Error::Io`] when a record cannot be read or removed; the others are removed all the same.
+    /// Call it again with the same `id` to finish: what is left is still found from it.
+    /// The error does not say which ids went, and the next call returns only what it takes itself: a
+    /// host then ends every session whose peer [`is_accepted`](Self::is_accepted) no longer names.
+    pub fn remove(&self, id: &PeerId) -> Result<Vec<PeerId>, Error> {
+        // Whoever was accepted when the call began is to go, though a rotation may have retired the
+        // key by the time the lock is held.
+        let began = unix_seconds(self.clock.now());
+        let began = self.is_accepted(id).then_some(began);
+        let _here = self.changing_here();
+        // Removing does not depend on the storage's lock.
+        let _shared = self.storage.lock(ACCEPTED_LOCK);
+
         let mut failed = None;
-        for section in [ACCEPTED, WAITING, SUCCESSORS] {
-            match self.storage.take(&key_name(section, id)) {
-                Ok(record) => removed |= record.is_some(),
-                Err(error) => failed = failed.or(Some(error)),
+        let mut going = self.linked(id, began, &mut failed);
+        let mut taken = vec![false; going.len()];
+        // The farthest first: a key goes after those it leads to, so that whatever stops this, the
+        // rest is still found from `id`.
+        for at in (0..going.len()).rev() {
+            let Going {
+                id,
+                found_from,
+                ref links,
+                unread,
+                mut finished,
+            } = going[at];
+            for section in [WAITING, SUCCESSORS, ACCEPTED] {
+                let name = key_name(section, &id);
+                let gone = match links {
+                    _ if section == ACCEPTED && unread => {
+                        finished = false;
+                        continue;
+                    }
+                    // Refused from now on, and still naming the key that could not go.
+                    Some(entry) if section == ACCEPTED && !finished => {
+                        let text =
+                            accepted_text(&entry.key, entry.successor.as_ref(), Some(REMOVED));
+                        self.replace(&name, &text).map(|()| true)
+                    }
+                    _ => match self.storage.take(&name) {
+                        Ok(record) => Ok(record.is_some()),
+                        Err(error) => Err(Error::Io(error)),
+                    },
+                };
+                match gone {
+                    Ok(gone) => taken[at] |= gone,
+                    Err(error) => {
+                        finished = false;
+                        failed = failed.or(Some(error));
+                    }
+                }
+            }
+            if let Some(from) = found_from {
+                going[from].finished &= finished;
             }
         }
-        if let Some(successor) = successor
-            && self
-                .read(SUCCESSORS, &successor)
-                .is_some_and(|entry| entry.predecessor == Some(*id))
-            && let Err(error) = self.storage.take(&key_name(SUCCESSORS, &successor))
-        {
-            failed = failed.or(Some(error));
-        }
         match failed {
-            Some(error) => Err(Error::Io(error)),
-            None => Ok(removed),
+            Some(error) => Err(error),
+            None => Ok(going
+                .iter()
+                .zip(taken)
+                .filter_map(|(key, taken)| taken.then_some(key.id))
+                .collect()),
         }
+    }
+
+    /// `id` and every key an open rotation links to it, each after the one it was found from.
+    /// `began` is when the removal began, if `id` was accepted then. The first failure is put in
+    /// `failed`.
+    fn linked(&self, id: &PeerId, began: Option<u64>, failed: &mut Option<Error>) -> Vec<Going> {
+        let mut fail = |error: Error| {
+            failed.get_or_insert(error);
+        };
+        let now = unix_seconds(self.clock.now());
+        let is_open = |entry: &Entry| {
+            entry
+                .retires
+                .is_none_or(|retires| retires == REMOVED || now < retires)
+        };
+        // A key that was retired at once while the removal waited still leads to its successor.
+        let was_open = |entry: &Entry| {
+            began.is_some_and(|began| entry.retires.is_some_and(|retires| began <= retires))
+        };
+        // The keys that are retiring, by the successor each names.
+        let mut retiring = Vec::new();
+        // A record that cannot be read may be one of them.
+        let mut all_read = true;
+        match self.list(ACCEPTED) {
+            Ok(ids) => {
+                for old in ids {
+                    match self.load(ACCEPTED, &old) {
+                        Ok(Some(entry)) if entry.retires.is_some() && is_open(&entry) => {
+                            retiring.extend(entry.successor.map(|successor| (successor, old)));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            all_read = false;
+                            fail(error);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                all_read = false;
+                fail(error);
+            }
+        }
+
+        let mut found: Vec<Going> = Vec::new();
+        let mut next = vec![(*id, None)];
+        while let Some((id, found_from)) = next.pop() {
+            // Records may name each other in a loop.
+            if found.iter().any(|key| key.id == id) {
+                continue;
+            }
+            let at = Some(found.len());
+            let mut key = Going {
+                id,
+                found_from,
+                links: None,
+                unread: false,
+                finished: all_read,
+            };
+            match self.load(ACCEPTED, &id) {
+                // Past its time it is only a record, linked to nobody.
+                Ok(Some(entry)) if !is_open(&entry) && !was_open(&entry) => {
+                    found.push(key);
+                    continue;
+                }
+                Ok(Some(entry)) => {
+                    if let Some(successor) = entry.successor {
+                        // A key that is not retiring names a pending successor, which names it back
+                        // unless it was removed since.
+                        let named_back = if entry.retires.is_some() {
+                            Ok(true)
+                        } else {
+                            self.load(SUCCESSORS, &successor).map(|pending| {
+                                pending.is_some_and(|pending| pending.predecessor == Some(id))
+                            })
+                        };
+                        match named_back {
+                            Ok(true) => {
+                                next.push((successor, at));
+                                key.links = Some(entry);
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                key.links = Some(entry);
+                                key.finished = false;
+                                fail(error);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    key.unread = true;
+                    fail(error);
+                }
+            }
+            next.extend(
+                retiring
+                    .iter()
+                    .filter(|(successor, _)| *successor == id)
+                    .map(|(_, old)| (*old, at)),
+            );
+            found.push(key);
+        }
+        found
+    }
+
+    /// Cuts the retiring key `old` off at once, before its retirement time, and keeps the successor
+    /// that was promoted in its place. A key that is itself retiring in favour of `old` names that
+    /// successor from then on, so that removing the peer still takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAccepted`] when `old` is not a key that is retiring: it is not accepted, has no
+    /// promoted successor, or is past its time; [`Error::Io`] when the storage fails.
+    pub fn retire_now(&self, old: &PeerId) -> Result<(), Error> {
+        let _changing = self.changing()?;
+        let entry = self
+            .load_current(old)?
+            .filter(|entry| entry.retires.is_some())
+            .ok_or(Error::NotAccepted)?;
+        for id in self.list(ACCEPTED)? {
+            if let Some(older) = self.load_current(&id)?
+                && older.retires.is_some()
+                && older.successor == Some(*old)
+            {
+                self.replace(
+                    &key_name(ACCEPTED, &id),
+                    &accepted_text(&older.key, entry.successor.as_ref(), older.retires),
+                )?;
+            }
+        }
+        self.storage
+            .take(&key_name(ACCEPTED, old))?
+            .map(drop)
+            .ok_or(Error::NotAccepted)
     }
 
     /// Whether `id` is accepted, not past its retirement time, and its stored key really hashes
@@ -940,6 +1196,7 @@ impl TrustStore {
         if new_id == *old {
             return Err(Error::Material);
         }
+        let _changing = self.changing()?;
         let entry = self
             .load_current(old)?
             .filter(|entry| entry.retires.is_none())
@@ -1007,6 +1264,7 @@ impl TrustStore {
     /// [`Error::NoSuccessor`] when `new` is not the pending successor of an accepted key;
     /// [`Error::Io`] when the storage fails.
     pub fn prove_successor(&self, new: &PeerId) -> Result<(), Error> {
+        let _changing = self.changing()?;
         let (old, pending) = self.load_pending(new)?.ok_or(Error::NoSuccessor)?;
         if pending.proven.is_some() {
             return Ok(());
@@ -1029,6 +1287,7 @@ impl TrustStore {
     /// [`Error::NotProven`] when nobody proved it and [`RotationOptions::allow_unproven`] is not
     /// set; [`Error::Io`] when the storage fails.
     pub fn promote_successor(&self, new: &PeerId) -> Result<PeerId, Error> {
+        let _changing = self.changing()?;
         let (old, pending) = self.load_pending(new)?.ok_or(Error::NoSuccessor)?;
         if !self.rotation.allow_unproven && pending.proven.is_none() {
             return Err(Error::NotProven);
@@ -1339,4 +1598,86 @@ fn parse(record: &[u8]) -> Option<Entry> {
         predecessor,
         proven,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::TryLockError;
+
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::storage::Memory;
+
+    /// A `Memory` that cannot lock, and notes who asks about a key while nobody holds the store's
+    /// own lock.
+    #[derive(Default)]
+    struct Unlocked {
+        memory: Memory,
+        changes: Mutex<Option<Arc<Mutex<()>>>>,
+        loose: Mutex<Vec<String>>,
+    }
+
+    impl Unlocked {
+        fn note(&self, operation: &str, name: &str) {
+            let free = self
+                .changes
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|changes| {
+                    !matches!(changes.try_lock(), Err(TryLockError::WouldBlock))
+                });
+            if free && !name.starts_with(INVITATIONS) {
+                self.loose.lock().unwrap().push(operation.to_owned());
+            }
+        }
+    }
+
+    impl Storage for Unlocked {
+        fn read(&self, name: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+            self.note("read", name);
+            self.memory.read(name)
+        }
+        fn create(&self, name: &str, contents: &[u8], access: Access) -> io::Result<bool> {
+            self.note("create", name);
+            self.memory.create(name, contents, access)
+        }
+        fn replace(&self, name: &str, contents: &[u8], access: Access) -> io::Result<()> {
+            self.note("replace", name);
+            self.memory.replace(name, contents, access)
+        }
+        fn take(&self, name: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+            self.note("take", name);
+            self.memory.take(name)
+        }
+        fn list(&self, section: &str) -> io::Result<Vec<String>> {
+            self.note("list", section);
+            self.memory.list(section)
+        }
+    }
+
+    #[test]
+    fn every_change_reads_and_writes_under_the_stores_own_lock() {
+        let key = |seed: u8| KeyMaterial::new("example", "PUBLIC KEY", vec![seed; 40]).unwrap();
+        let storage = Arc::new(Unlocked::default());
+        let store = TrustStore::open(Arc::clone(&storage));
+        store.record_waiting(&key(1), None);
+        *storage.changes.lock().unwrap() = Some(Arc::clone(&store.changes));
+        // Clones, and a store given another waiting queue, share the lock.
+        let store = store.clone().waiting_queue(WaitingSettings::default());
+        let loose = || core::mem::take(&mut *storage.loose.lock().unwrap());
+
+        store.accept(&key(1).id()).unwrap();
+        store.accept_key(&key(9)).unwrap();
+        store.announce_successor(&key(1).id(), &key(2)).unwrap();
+        store.prove_successor(&key(2).id()).unwrap();
+        store.promote_successor(&key(2).id()).unwrap();
+        store.retire_now(&key(1).id()).unwrap();
+        assert!(loose().is_empty());
+        // Whether the peer was accepted when the call began.
+        store.remove(&key(2).id()).unwrap();
+        assert_eq!(loose(), ["read"]);
+        assert_eq!(store.accepted().unwrap(), [key(9).id()]);
+    }
 }
