@@ -104,7 +104,7 @@ pub fn read_or_create<S: Storage + ?Sized, E: From<io::Error>>(storage: &S, name
 pub struct Folder;     // Clone, Debug, Eq
 impl Folder { pub fn at(directory: impl Into<PathBuf>) -> Folder;                        // creates nothing until a write or a lock
               pub fn of_file(path: impl AsRef<Path>) -> io::Result<(Folder, String)>;    // a key file a user names: its folder and name
-              pub fn owner_only(self) -> Folder; }   // secrets alone: writes all OwnerOnly; on Unix refuses to read a file group or others can
+              pub fn owner_only(self) -> Folder; }   // secrets alone: writes all OwnerOnly; on Unix refuses to read a file group or others have any access to
 // feature storage-rules
 pub fn rules::check<S: Storage>(make: impl Fn() -> S);       // panics naming the guarantee that does not hold; `make`: new, empty
 ```

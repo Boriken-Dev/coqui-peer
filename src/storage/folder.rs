@@ -40,9 +40,9 @@ impl Folder {
     }
 
     /// This storage holding secrets alone: every record is written [`Access::OwnerOnly`], and on
-    /// Unix a [`read`](Storage::read) refuses a file that group or others can read, with
-    /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), as OpenSSH refuses such a key. For a
-    /// key file that somebody else may have put there.
+    /// Unix a [`read`](Storage::read) refuses a file that group or others have any access to, with
+    /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), as OpenSSH refuses such a key: one they
+    /// can write is theirs to replace. For a key file that somebody else may have put there.
     #[must_use]
     pub fn owner_only(mut self) -> Self {
         self.owner_only = true;
@@ -138,17 +138,17 @@ fn not_a_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What the file holds; with `owner_only`, unless group or others can read it.
+/// What the file holds; with `owner_only`, unless group or others have any access to it.
 fn contents(path: &Path, owner_only: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut file = file::retried(|| fs::File::open(path))?;
     let metadata = file.metadata()?;
     #[cfg(unix)]
     if owner_only {
         use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o044 != 0 {
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the file can be read by others than its owner",
+                "the file is open to others than its owner",
             ));
         }
     }

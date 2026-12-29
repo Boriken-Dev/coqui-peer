@@ -136,7 +136,7 @@ fn a_folder_of_secrets_reads_what_it_writes() {
 
 #[cfg(unix)]
 #[test]
-fn a_folder_of_secrets_refuses_a_file_others_can_read() -> io::Result<()> {
+fn a_folder_of_secrets_refuses_a_file_open_to_others() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("key");
@@ -147,6 +147,9 @@ fn a_folder_of_secrets_refuses_a_file_others_can_read() -> io::Result<()> {
         (0o644, false),
         (0o640, false),
         (0o604, false),
+        (0o620, false),
+        (0o602, false),
+        (0o610, false),
         (0o600, true),
         (0o400, true),
     ] {
