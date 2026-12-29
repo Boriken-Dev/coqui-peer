@@ -18,6 +18,9 @@ use crate::file;
 /// - Nothing is created until a record is written or a lock taken; the directories are then.
 /// - [`lock`](Storage::lock) locks an empty file of that name, which stays; `None` where the file
 ///   system has no locks.
+/// - On Unix, where hard links are refused (an Android app's own files, a FAT volume), a
+///   [`create`](Storage::create) holds back other creates by a lock on the directory. A
+///   [`replace`](Storage::replace) of the same name at that instant can be written over there.
 /// - Names of its own temporary files (`<name>.<number>.<number>.<number>.tmp`), which a crash can
 ///   leave behind, are refused as records and not listed.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,13 +1,19 @@
 //! What happens at the total: refusing, or pushing out the oldest entry of the source that holds
 //! the most, in `WaitingQueue` and in the store.
 
+mod common;
+
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use common::{New, Place, over_each_storage};
+use coqui_peer::storage::{Access, Storage};
 use coqui_peer::{
-    KeyMaterial, PeerId, TrustStore, WaitingLimits, WaitingQueue, WhenFull, WhenTotalFull,
+    Clock, KeyMaterial, PeerId, TrustStore, TrustStoreBuilder, WaitingLimits, WaitingQueue,
+    WhenFull, WhenTotalFull,
 };
 
 fn id(n: u32) -> PeerId {
@@ -344,11 +350,15 @@ fn key(seed: u32) -> KeyMaterial {
     KeyMaterial::new("example", "PUBLIC KEY", bytes).unwrap()
 }
 
-fn store(directory: &std::path::Path, total: usize) -> TrustStore {
+fn builder(place: &Place, total: usize) -> TrustStoreBuilder {
     TrustStore::builder()
-        .state_dir(directory)
+        .shared_storage(place.storage.clone())
         .record_interval(Duration::ZERO)
         .limits(limits(16, total))
+}
+
+fn store(place: &Place, total: usize) -> TrustStore {
+    builder(place, total)
         .when_total_full(WhenTotalFull::ReplaceLargestSource)
         .build()
         .unwrap()
@@ -368,23 +378,28 @@ fn waiting(store: &TrustStore) -> BTreeMap<PeerId, String> {
         .collect()
 }
 
-/// Sets a waiting file's modification time `ago` before now.
-fn age(directory: &std::path::Path, seed: u32, ago: Duration) {
-    let path = directory
-        .join("peers/waiting")
-        .join(format!("{}.pem", key(seed).id().hex()));
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(SystemTime::now() - ago)
-        .unwrap();
+/// The name of the waiting record of `key(seed)`.
+fn name(seed: u32) -> String {
+    format!("waiting/{}.pem", key(seed).id().hex())
 }
 
-#[test]
-fn a_store_replaces_the_oldest_of_the_largest_source() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = store(directory.path(), 3);
+/// The records in `waiting/`, sound or not.
+fn stored(storage: &Arc<dyn Storage>) -> usize {
+    storage.list("waiting").unwrap().len()
+}
+
+over_each_storage! {
+    a_store_replaces_the_oldest_of_the_largest_source
+    a_store_counts_the_records_it_did_not_write_by_source_and_age
+    a_record_that_does_not_say_since_when_counts_as_new
+    a_store_that_refuses_keeps_who_is_waiting
+    stores_sharing_a_storage_never_pass_the_total
+    threads_sharing_a_store_never_pass_the_total
+}
+
+fn a_store_replaces_the_oldest_of_the_largest_source(new: New) {
+    let place = new();
+    let store = store(&place, 3);
     record(&store, 1, "192.0.2.1:1");
     record(&store, 2, "192.0.2.2:1");
     record(&store, 3, "192.0.2.2:2");
@@ -396,22 +411,23 @@ fn a_store_replaces_the_oldest_of_the_largest_source() {
     assert!(store.waiting_key(&key(2).id()).is_none());
 }
 
-#[test]
-fn a_store_counts_the_files_it_did_not_write_by_source_and_age() {
-    let directory = tempfile::tempdir().unwrap();
-    let first = store(directory.path(), 4);
-    record(&first, 1, "192.0.2.1:1");
-    record(&first, 2, "192.0.2.2:1");
-    record(&first, 3, "192.0.2.2:2");
-    record(&first, 4, "192.0.2.3:1");
-    // Older than any uptime, and written in the other order than the ages say. Windows file
-    // times reach back far enough to be older than any performance counter too.
-    let year = Duration::from_secs(365 * 86_400);
-    let unit = if cfg!(windows) { year } else { year / 100 };
-    age(directory.path(), 2, 200 * unit);
-    age(directory.path(), 3, 300 * unit);
+fn a_store_counts_the_records_it_did_not_write_by_source_and_age(new: New) {
+    let place = new();
+    // Recorded so long ago: older than any uptime, and in the other order than the seeds say.
+    let recorded = |seed: u32, source: &str, years: u32| {
+        let ago = Duration::from_secs(365 * 86_400) * years;
+        let store = builder(&place, 4)
+            .clock(Clock::from_fn(move || SystemTime::now() - ago))
+            .build()
+            .unwrap();
+        record(&store, seed, source);
+    };
+    recorded(1, "192.0.2.1:1", 0);
+    recorded(2, "192.0.2.2:1", 20);
+    recorded(3, "192.0.2.2:2", 30);
+    recorded(4, "192.0.2.3:1", 0);
     // Another process, or this one started again, knows none of them.
-    let second = store(directory.path(), 4);
+    let second = store(&place, 4);
     record(&second, 5, "192.0.2.4:1");
     let kept = waiting(&second);
     assert_eq!(kept.len(), 4);
@@ -428,58 +444,67 @@ fn a_store_counts_the_files_it_did_not_write_by_source_and_age() {
     );
 }
 
-#[test]
-fn a_store_that_refuses_keeps_who_is_waiting() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = TrustStore::builder()
-        .state_dir(directory.path())
-        .record_interval(Duration::ZERO)
-        .limits(limits(16, 2))
-        .build()
+fn a_record_that_does_not_say_since_when_counts_as_new(new: New) {
+    let place = new();
+    let hour_ago = Clock::from_fn(|| SystemTime::now() - Duration::from_secs(3600));
+    let first = builder(&place, 2).clock(hour_ago).build().unwrap();
+    record(&first, 1, "192.0.2.1:1");
+    record(&first, 2, "192.0.2.2:1");
+    let record_of_1 = place.storage.read(&name(1)).unwrap().unwrap();
+    let text = String::from_utf8(record_of_1.to_vec()).unwrap();
+    let without: String = text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("Since: "))
+        .collect();
+    assert_ne!(text, without);
+    let access = Access::Default;
+    place
+        .storage
+        .replace(&name(1), without.as_bytes(), access)
         .unwrap();
+
+    record(&store(&place, 2), 3, "192.0.2.3:1");
+    let kept = waiting(&first);
+    assert!(kept.contains_key(&key(1).id()) && kept.contains_key(&key(3).id()));
+}
+
+fn a_store_that_refuses_keeps_who_is_waiting(new: New) {
+    let place = new();
+    let store = builder(&place, 2).build().unwrap();
     for seed in 1..=3 {
         record(&store, seed, &network(seed));
     }
     let kept = waiting(&store);
     assert_eq!(kept.len(), 2);
     assert!(!kept.contains_key(&key(3).id()));
-    assert!(!directory.path().join("peers/waiting.lock").exists());
+    if let Some(directory) = &place.directory {
+        assert!(!directory.path().join("peers/waiting.lock").exists());
+    }
 }
 
+#[cfg(feature = "folder")]
 #[test]
 fn a_file_that_cannot_be_removed_keeps_its_place_and_the_newcomer_out() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = store(directory.path(), 2);
+    let place = common::folder();
+    let store = store(&place, 2);
     record(&store, 1, "192.0.2.1:1");
     record(&store, 2, "192.0.2.2:1");
     // A directory where the oldest file was: it cannot be removed as a file.
-    let path = directory
-        .path()
-        .join("peers/waiting")
-        .join(format!("{}.pem", key(1).id().hex()));
+    let directory = place.directory.as_ref().unwrap().path();
+    let path = directory.join("peers").join(name(1));
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     record(&store, 3, "192.0.2.3:1");
-    let kept = waiting_files(directory.path());
-    assert_eq!(kept.len(), 2);
+    assert_eq!(stored(&place.storage), 2);
+    assert!(path.is_dir());
     assert!(store.waiting_key(&key(3).id()).is_none());
 }
 
-/// The `.pem` names in the waiting directory.
-fn waiting_files(directory: &std::path::Path) -> Vec<String> {
-    std::fs::read_dir(directory.join("peers/waiting"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".pem"))
-        .collect()
-}
-
-#[test]
-fn stores_sharing_a_directory_never_pass_the_total() {
+fn stores_sharing_a_storage_never_pass_the_total(new: New) {
     const TOTAL: usize = 4;
-    let directory = tempfile::tempdir().unwrap();
-    // One queue each, as two processes have: only the directory and its lock are shared.
-    let stores: Vec<TrustStore> = (0..4).map(|_| store(directory.path(), TOTAL)).collect();
+    let place = new();
+    // One queue each, as two processes have: only the storage and its lock are shared.
+    let stores: Vec<TrustStore> = (0..4).map(|_| store(&place, TOTAL)).collect();
     for round in 0..10 {
         let start = std::sync::Barrier::new(stores.len());
         std::thread::scope(|scope| {
@@ -494,23 +519,17 @@ fn stores_sharing_a_directory_never_pass_the_total() {
                 });
             }
         });
-        let count = waiting_files(directory.path()).len();
+        let count = stored(&place.storage);
         assert!(count <= TOTAL, "{count} waiting after round {round}");
     }
-    assert_eq!(waiting_files(directory.path()).len(), TOTAL);
+    assert_eq!(stored(&place.storage), TOTAL);
 }
 
-#[test]
-fn threads_sharing_a_store_never_pass_the_total() {
+fn threads_sharing_a_store_never_pass_the_total(new: New) {
     const TOTAL: usize = 4;
     for round in 0..20 {
-        let directory = tempfile::tempdir().unwrap();
-        let store = TrustStore::builder()
-            .state_dir(directory.path())
-            .record_interval(Duration::ZERO)
-            .limits(limits(16, TOTAL))
-            .build()
-            .unwrap();
+        let place = new();
+        let store = builder(&place, TOTAL).build().unwrap();
         let start = std::sync::Barrier::new(16);
         std::thread::scope(|scope| {
             for at in 0..16 {
@@ -521,10 +540,6 @@ fn threads_sharing_a_store_never_pass_the_total() {
                 });
             }
         });
-        assert_eq!(
-            waiting_files(directory.path()).len(),
-            TOTAL,
-            "round {round}"
-        );
+        assert_eq!(stored(&place.storage), TOTAL, "round {round}");
     }
 }

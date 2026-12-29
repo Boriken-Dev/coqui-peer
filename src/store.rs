@@ -4,9 +4,7 @@ use core::fmt;
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use core::str::FromStr;
 use core::time::Duration;
-use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -15,15 +13,15 @@ use sha2::{Digest as _, Sha256};
 
 use crate::clock::{Clock, from_unix_seconds, unix_seconds};
 use crate::error::Error;
-use crate::file::{self, Access};
 use crate::id::PeerId;
 use crate::key::KeyMaterial;
 use crate::pem;
 use crate::random::Random;
+use crate::storage::{Access, Storage};
 use crate::waiting::{WaitingQueue, WaitingSettings, WhenFull, WhenTotalFull};
 use coqui_builder::builder::Holds;
 
-/// The version of the on-disk format [`TrustStore`] writes and reads.
+/// The version of the record format [`TrustStore`] writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The longest invitation label, in bytes.
@@ -37,8 +35,17 @@ const MAX_EVENTS: usize = 1024;
 pub(crate) const DEFAULT_IPV6_PREFIX: u8 = 64;
 
 /// How far ahead of [`Instant::now`] the store's queue counts its time, about a thousand years:
-/// on Windows an `Instant` cannot go back past the boot, and a waiting file can be older.
+/// on Windows an `Instant` cannot go back past the boot, and a waiting record can be older.
 const QUEUE_AHEAD: Duration = Duration::from_secs(1 << 35);
+
+/// The sections records are kept in.
+const ACCEPTED: &str = "accepted";
+const WAITING: &str = "waiting";
+const SUCCESSORS: &str = "successors";
+const INVITATIONS: &str = "invitations";
+
+/// The name whoever replaces waiting records locks.
+const WAITING_LOCK: &str = "waiting.lock";
 
 /// Bounds on the waiting queue.
 ///
@@ -54,7 +61,7 @@ pub struct WaitingLimits {
     /// (/64 by default).
     #[map(default = WaitingLimits::default().per_source)]
     pub per_source: usize,
-    /// Entries the whole directory may hold; at it nothing is recorded, unless the queue
+    /// Entries the whole store may hold; at it nothing is recorded, unless the queue
     /// replaces ([`WhenTotalFull`]).
     #[map(default = WaitingLimits::default().total)]
     pub total: usize,
@@ -135,7 +142,7 @@ pub struct WaitingEntry {
     pub source: Option<SocketAddr>,
 }
 
-/// The id of an invitation: the SHA-256 of its secret, and the name of its file. Knowing it
+/// The id of an invitation: the SHA-256 of its secret, and the name of its record. Knowing it
 /// does not let anyone redeem the invitation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InvitationId([u8; 32]);
@@ -315,8 +322,22 @@ pub enum RotationEvent {
     },
 }
 
-/// Persistent trust: peers an operator accepted, peers that were turned away and wait to be
-/// accepted (pairing), open invitations, and announced successor keys.
+/// Trust kept in a [`Storage`] of the application's: peers an operator accepted, peers that were
+/// turned away and wait to be accepted (pairing), open invitations, and announced successor keys.
+///
+/// The store keeps the rules and the storage keeps the records. Every answer reads the storage, so
+/// a peer another process sharing it accepted or removed is accepted or refused from then on. A
+/// record that does not parse, or whose key does not hash to its name, is not trusted, whatever
+/// storage it came from, and a storage that fails accepts nobody.
+///
+/// ```
+/// use coqui_peer::TrustStore;
+/// use coqui_peer::storage::Memory;
+///
+/// let store = TrustStore::open(Memory::default());
+/// assert!(store.accepted()?.is_empty());
+/// # Ok::<(), coqui_peer::Error>(())
+/// ```
 ///
 /// # Pairing
 ///
@@ -350,54 +371,58 @@ pub enum RotationEvent {
 /// # Key material and methods
 ///
 /// The store keeps the bytes a method hands it as a [`KeyMaterial`] and never interprets
-/// them: a PEM certificate for `tls`, another method's own key for it. Each file records the
+/// them: a PEM certificate for `tls`, another method's own key for it. Each record states the
 /// method name, so a store can hold the keys of several methods side by side, and a method
 /// reads only the entries that name it. The id of an entry is the SHA-256 of its bytes; the
-/// store checks that when it reads a file.
+/// store checks that when it reads a record.
 ///
-/// # On-disk format (version 1)
+/// # Record format (version 1)
 ///
-/// Under `<state_dir>/peers/`:
+/// The records, by name; in a `storage::Folder` each is a file:
 ///
 /// ```text
 /// accepted/<64 lowercase hex>.pem     one PEM block; the name is the peer's id
 /// waiting/<64 lowercase hex>.pem      the same, for a peer that proved its key and was refused
 /// successors/<64 lowercase hex>.pem   an announced successor key, named by its id
 /// invitations/<64 lowercase hex>.inv  an open invitation, named by the SHA-256 of its secret
+/// invitations/<64 lowercase hex>.revoked  empty: the invitation was revoked
 /// ```
 ///
-/// Before the PEM block a file may hold header lines (PEM allows explanatory text there):
-/// `Method: <name>`; in a waiting file `Source: <ip>:<port>` (IPv6 as `[addr]:port`), the
-/// address the handshake came from; in an accepted file `Successor: <64 hex>` (the announced
-/// or promoting successor) and `Retires: <unix seconds>`; in a successor file
-/// `Predecessor: <64 hex>`. An invitation file is header lines only: `Expires: <unix
+/// Before the PEM block a record may hold header lines (PEM allows explanatory text there):
+/// `Method: <name>`; in a waiting record `Source: <ip>:<port>` (IPv6 as `[addr]:port`), the
+/// address the handshake came from, and `Since: <unix seconds>`, when it was recorded; in an
+/// accepted record `Successor: <64 hex>` (the announced or promoting successor) and
+/// `Retires: <unix seconds>`; in a successor record `Predecessor: <64 hex>` and
+/// `Proven: <unix seconds>`. An invitation is header lines only: `Expires: <unix
 /// seconds>`, `Uses: <count>` and, when not empty, `Label: <text>`; it never holds the
-/// secret. A key file without a `Method:` line, or named otherwise, is not read. Accepting moves a file from `waiting/` to
-/// `accepted/`, rewritten without the `Source:` line.
+/// secret. A key record without a `Method:` line, or named otherwise, is not read. Accepting moves
+/// a record from `waiting/` to `accepted/`, rewritten without the `Source:` and `Since:` lines.
+/// `waiting.lock` is the name whoever replaces waiting records [locks](Storage::lock).
 #[derive(Debug, Clone)]
 pub struct TrustStore {
-    root: PathBuf,
+    storage: Arc<dyn Storage>,
     waiting: Arc<Mutex<WaitingQueue>>,
     events: Arc<Mutex<VecDeque<RotationEvent>>>,
     clock: Clock,
     rotation: RotationOptions,
 }
 
-/// What a store file holds.
+/// What a key record holds.
 struct Entry {
     key: KeyMaterial,
     source: Option<SocketAddr>,
+    since: Option<u64>,
     successor: Option<PeerId>,
     retires: Option<u64>,
     predecessor: Option<PeerId>,
     proven: Option<u64>,
 }
 
-/// What a [`TrustStore`] is built from, besides the directory and the clock, in the form a
+/// What a [`TrustStore`] is built from, besides the storage and the clock, in the form a
 /// file, a form or a peer fills.
 ///
 /// Every key is optional (an absent one is its default) and an unknown key is refused. The
-/// directory is not a setting: [`TrustStoreBuilder::state_dir`] takes it. The type is
+/// storage is not a setting: [`TrustStoreBuilder::storage`] takes it. The type is
 /// `Describe`, so a `Partial<TrustStoreSettings>` is filled from text and built, and it is
 /// `#[non_exhaustive]`: start from [`Default`] and assign the fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, coqui_builder::Describe)]
@@ -421,45 +446,42 @@ impl TrustStoreSettings {
     }
 }
 
-/// What a [`TrustStoreBuilder`] collects: the settings, the directory and the clock.
+/// What a [`TrustStoreBuilder`] collects: the settings, the storage and the clock.
 ///
-/// The directory is required, the clock is the system clock unless given. Build the store with
+/// The storage is required, the clock is the system clock unless given. Build the store with
 /// [`TrustStore::builder`].
 #[derive(coqui_builder::Builder, Debug)]
-#[builder(build = TrustStore, fallible)]
+#[builder(build = TrustStore)]
 pub struct TrustStoreParts {
     settings: TrustStoreSettings,
-    #[builder(input)]
-    state_dir: PathBuf,
+    #[builder(input, setter = "shared_storage")]
+    storage: Arc<dyn Storage>,
     #[builder(input)]
     clock: Option<Clock>,
 }
 
-impl TryFrom<TrustStoreParts> for TrustStore {
-    type Error = Error;
-
-    /// Opens the store (creating the directories when absent).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Io`] when the directories cannot be created.
-    fn try_from(parts: TrustStoreParts) -> Result<Self, Error> {
-        let root = parts.state_dir.join("peers");
-        fs::create_dir_all(root.join("accepted")).map_err(Error::Io)?;
-        fs::create_dir_all(root.join("waiting")).map_err(Error::Io)?;
-        Ok(TrustStore {
-            root,
+impl From<TrustStoreParts> for TrustStore {
+    /// The store over the storage, which is not read or written until the store is used.
+    fn from(parts: TrustStoreParts) -> Self {
+        Self {
+            storage: parts.storage,
             waiting: Arc::new(Mutex::new(WaitingQueue::from_settings(
                 parts.settings.waiting,
             ))),
             events: Arc::default(),
             clock: parts.clock.unwrap_or_default(),
             rotation: parts.settings.rotation,
-        })
+        }
     }
 }
 
 impl TrustStoreBuilder {
+    /// The storage the store keeps its records in; required. One that is shared already is given
+    /// with `shared_storage`, or as an `Arc`, which is a storage itself.
+    pub fn storage(self, storage: impl Storage + 'static) -> Self {
+        self.shared_storage(Arc::new(storage) as Arc<dyn Storage>)
+    }
+
     /// The bounds on the waiting queue. Default 16 per source, 1000 in all, 60 seconds.
     pub fn limits(mut self, limits: WaitingLimits) -> Self {
         self.partial_mut()
@@ -507,16 +529,13 @@ impl TrustStoreBuilder {
 }
 
 impl TrustStore {
-    /// Opens (creating when absent) the store under `<state_dir>/peers` with every setting at its
-    /// default: `TrustStore::builder().state_dir(state_dir).build()`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Io`] when the directories cannot be created.
-    pub fn open(state_dir: &Path) -> Result<Self, Error> {
-        Self::try_from(TrustStoreParts {
+    /// The store over `storage` with every setting at its default:
+    /// `TrustStore::builder().storage(storage).build()`. Nothing is read or written until the store
+    /// is used, so a storage that cannot be reached is an error of the calls that need it.
+    pub fn open(storage: impl Storage + 'static) -> Self {
+        Self::from(TrustStoreParts {
             settings: TrustStoreSettings::default(),
-            state_dir: state_dir.to_path_buf(),
+            storage: Arc::new(storage),
             clock: None,
         })
     }
@@ -570,14 +589,14 @@ impl TrustStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the directory cannot be read.
+    /// [`Error::Io`] when the storage cannot list them.
     pub fn waiting(&self) -> Result<Vec<WaitingEntry>, Error> {
         Ok(self
-            .list("waiting")?
+            .list(WAITING)?
             .into_iter()
             .map(|id| WaitingEntry {
                 id,
-                source: self.read("waiting", &id).and_then(|entry| entry.source),
+                source: self.read(WAITING, &id).and_then(|entry| entry.source),
             })
             .collect())
     }
@@ -586,50 +605,44 @@ impl TrustStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the directory cannot be read.
+    /// [`Error::Io`] when the storage cannot list them.
     pub fn accepted(&self) -> Result<Vec<PeerId>, Error> {
         Ok(self
-            .list("accepted")?
+            .list(ACCEPTED)?
             .into_iter()
             .filter(|id| self.current(id).is_some())
             .collect())
     }
 
-    /// The key material of an accepted peer, when it is accepted, not retired, and its file is
-    /// sound.
+    /// The key material of an accepted peer, when it is accepted, not retired, and its record is
+    /// sound. `None` too when the storage fails.
     pub fn accepted_key(&self, id: &PeerId) -> Option<KeyMaterial> {
         self.current(id).map(|entry| entry.key)
     }
 
-    /// The key material of a waiting peer, when it is waiting and its file is sound.
+    /// The key material of a waiting peer, when it is waiting and its record is sound.
     pub fn waiting_key(&self, id: &PeerId) -> Option<KeyMaterial> {
-        self.read("waiting", id).map(|entry| entry.key)
+        self.read(WAITING, id).map(|entry| entry.key)
     }
 
     /// Accepts a waiting peer by its id.
     ///
     /// # Errors
     ///
-    /// [`Error::NotWaiting`], [`Error::AlreadyAccepted`], or [`Error::Material`] when the
-    /// stored key does not hash to the name.
+    /// [`Error::NotWaiting`], [`Error::AlreadyAccepted`], [`Error::Material`] when the stored key
+    /// does not hash to the name, or [`Error::Io`] when the storage fails.
     pub fn accept(&self, id: &PeerId) -> Result<(), Error> {
         if self.is_accepted(id) {
             return Err(Error::AlreadyAccepted);
         }
-        let path = self.existing("waiting", id).ok_or(Error::NotWaiting)?;
-        let text = fs::read_to_string(&path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                Error::NotWaiting
-            } else {
-                Error::Io(error)
-            }
-        })?;
-        let entry = parse(&text).ok_or(Error::Material)?;
-        if entry.key.id() != *id {
-            return Err(Error::Material);
-        }
-        self.write_current(&entry.key)?;
-        let _ = fs::remove_file(path);
+        let record = self
+            .storage
+            .read(&key_name(WAITING, id))?
+            .ok_or(Error::NotWaiting)?;
+        let key = sound(&record, id).ok_or(Error::Material)?.key;
+        // Accepted first, so that a failure between the two leaves the peer waiting.
+        self.write_current(&key)?;
+        let _ = self.storage.take(&key_name(WAITING, id));
         Ok(())
     }
 
@@ -638,13 +651,13 @@ impl TrustStore {
     /// # Errors
     ///
     /// [`Error::Material`] when the key is not valid, [`Error::AlreadyAccepted`] when it is
-    /// accepted and current, [`Error::Io`] on write failure. A key past its retirement time is
-    /// accepted again, its file rewritten without `Successor:` and `Retires:`.
+    /// accepted and current, [`Error::Io`] when the storage fails. A key past its retirement time
+    /// is accepted again, its record rewritten without `Successor:` and `Retires:`.
     pub fn accept_key(&self, key: &KeyMaterial) -> Result<PeerId, Error> {
         key.check()?;
         let id = key.id();
         self.write_current(key)?;
-        let _ = fs::remove_file(self.path("waiting", &id));
+        let _ = self.storage.take(&key_name(WAITING, &id));
         Ok(id)
     }
 
@@ -653,27 +666,33 @@ impl TrustStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when a file cannot be removed.
+    /// [`Error::Io`] when a record cannot be removed; the others are removed all the same.
     pub fn remove(&self, id: &PeerId) -> Result<bool, Error> {
+        let successor = self.read(ACCEPTED, id).and_then(|entry| entry.successor);
         let mut removed = false;
-        if let Some(successor) = self.read("accepted", id).and_then(|entry| entry.successor)
-            && self
-                .read("successors", &successor)
-                .is_some_and(|entry| entry.predecessor == Some(*id))
-        {
-            fs::remove_file(self.path("successors", &successor)).map_err(Error::Io)?;
-        }
-        for section in ["accepted", "waiting", "successors"] {
-            if let Some(path) = self.existing(section, id) {
-                fs::remove_file(path).map_err(Error::Io)?;
-                removed = true;
+        let mut failed = None;
+        for section in [ACCEPTED, WAITING, SUCCESSORS] {
+            match self.storage.take(&key_name(section, id)) {
+                Ok(record) => removed |= record.is_some(),
+                Err(error) => failed = failed.or(Some(error)),
             }
         }
-        Ok(removed)
+        if let Some(successor) = successor
+            && self
+                .read(SUCCESSORS, &successor)
+                .is_some_and(|entry| entry.predecessor == Some(*id))
+            && let Err(error) = self.storage.take(&key_name(SUCCESSORS, &successor))
+        {
+            failed = failed.or(Some(error));
+        }
+        match failed {
+            Some(error) => Err(Error::Io(error)),
+            None => Ok(removed),
+        }
     }
 
     /// Whether `id` is accepted, not past its retirement time, and its stored key really hashes
-    /// to it.
+    /// to it. `false` when the storage fails.
     pub fn is_accepted(&self, id: &PeerId) -> bool {
         self.current(id).is_some()
     }
@@ -688,7 +707,7 @@ impl TrustStore {
     /// ([`WhenFull`]); it records a new peer at most once per
     /// [`record_interval`](TrustStoreBuilder::record_interval); the same
     /// peer from the same source is recorded at most once per
-    /// [`rerecord`](WaitingLimits::rerecord); the directory holds at most
+    /// [`rerecord`](WaitingLimits::rerecord); the store holds at most
     /// [`total`](WaitingLimits::total), a newcomer then being refused or, under
     /// [`WhenTotalFull::ReplaceLargestSource`], taking the place of the oldest entry of the
     /// source with the most. A source is an IPv4 address (IPv4-mapped IPv6 included)
@@ -700,26 +719,26 @@ impl TrustStore {
     /// clears the list; replacing lets them push out those who wait. Neither is safe from a
     /// holder of very many networks.
     ///
-    /// When replacing, entries another process or an earlier run wrote are read from the
-    /// directory (the `Source:` line, and the file's modification time for its age) and count
-    /// like this one's; a file that is not a sound entry counts and is never removed. If a file
-    /// to be pushed out cannot be removed, the newcomer is not recorded. The count, the removals
-    /// and the write are made under a lock on `peers/waiting.lock`, so processes sharing the
-    /// directory do not pass the total, where the filesystem can lock.
+    /// When replacing, entries another process or an earlier run wrote are read from the storage
+    /// (the `Source:` line, and the `Since:` line for the age, one without it being new) and count
+    /// like this one's; a record that is not a sound entry counts and is never removed. If a record
+    /// to be pushed out cannot be removed, the newcomer is not recorded. The count, the removals and
+    /// the write are made under the storage's [lock](Storage::lock) on `waiting.lock`, so processes
+    /// sharing the storage do not pass the total, where the storage can lock.
     pub fn record_waiting(&self, key: &KeyMaterial, source: Option<SocketAddr>) {
         if key.check().is_err() {
             return;
         }
         let id = key.id();
-        if self.existing("waiting", &id).is_some() {
+        if !matches!(self.storage.read(&key_name(WAITING, &id)), Ok(None)) {
             return;
         }
         // Held from the count to the write, so that two records never take one place.
         let mut queue = self.queue();
         let settings = queue.settings();
         let replaces = settings.when_total_full == WhenTotalFull::ReplaceLargestSource;
-        let _lock = replaces.then(|| self.lock_waiting()).flatten();
-        let Ok(stored) = self.list("waiting") else {
+        let _lock = replaces.then(|| self.storage.lock(WAITING_LOCK));
+        let Ok(stored) = self.list(WAITING) else {
             return;
         };
         if stored.binary_search(&id).is_ok() {
@@ -738,47 +757,35 @@ impl TrustStore {
         }
         let mut left = stored.len();
         for old in &admission.evict {
-            match file::retried(|| fs::remove_file(self.path("waiting", old))) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {}
-                _ => left = left.saturating_sub(1),
+            if self.storage.take(&key_name(WAITING, old)).is_ok() {
+                left = left.saturating_sub(1);
             }
         }
-        // A file that stayed keeps its place, which the newcomer then does not take.
+        // A record that stayed keeps its place, which the newcomer then does not take.
         if left >= settings.limits.total {
             return;
         }
         let mut text = source.map_or_else(String::new, |s| format!("Source: {s}\n"));
-        text.push_str(&format!("Method: {}\n", key.method));
+        text.push_str(&format!(
+            "Since: {}\nMethod: {}\n",
+            unix_seconds(self.clock.now()),
+            key.method
+        ));
         text.push_str(&pem::encode(&key.label, &key.bytes));
-        let _ = write_new(&self.path("waiting", &id), &text);
+        let _ = self.create(&key_name(WAITING, &id), &text);
     }
 
-    /// The lock processes sharing the directory take to replace waiting entries, held until
-    /// dropped; `None` where it cannot be taken.
-    fn lock_waiting(&self) -> Option<fs::File> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join("waiting.lock"))
-            .ok()?;
-        file::lock(&file).ok()?;
-        Some(file)
-    }
-
-    /// Tells `queue` of the waiting files among `stored` it does not know.
+    /// Tells `queue` of the waiting records among `stored` it does not know.
     fn seed(&self, queue: &mut WaitingQueue, stored: &[PeerId], now: Instant) {
         let known = queue.stored_ids();
+        let clock = unix_seconds(self.clock.now());
         for id in stored.iter().filter(|id| !known.contains(id)) {
-            let Some(entry) = self.read("waiting", id) else {
+            let Some(entry) = self.read(WAITING, id) else {
                 continue;
             };
-            let age = fs::metadata(self.path("waiting", id))
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|written| written.elapsed().ok())
-                .unwrap_or_default();
-            queue.seed(*id, entry.source, now.checked_sub(age).unwrap_or(now));
+            let age = entry.since.map_or(0, |since| clock.saturating_sub(since));
+            let at = now.checked_sub(Duration::from_secs(age)).unwrap_or(now);
+            queue.seed(*id, entry.source, at);
         }
     }
 
@@ -788,7 +795,8 @@ impl TrustStore {
     ///
     /// [`Error::InvalidOptions`] when `label` is not one line of at most [`MAX_LABEL`]
     /// bytes without surrounding spaces, `uses` is 0 or `valid_for` is zero;
-    /// [`Error::Random`] when `random` fails; [`Error::Io`] when the file cannot be written.
+    /// [`Error::Random`] when `random` fails; [`Error::Io`] when the storage cannot write it, or
+    /// holds one with this secret.
     pub fn invite(
         &self,
         random: &Random,
@@ -809,12 +817,13 @@ impl TrustStore {
             uses: options.uses,
             label: label.to_owned(),
         };
-        fs::create_dir_all(self.root.join("invitations")).map_err(Error::Io)?;
-        write_new(
-            &self.invitation_path(&invitation.id()),
+        let written = self.create(
+            &invitation_name(&invitation.id()),
             &invitation_text(expires, options.uses, label),
-        )
-        .map_err(Error::Io)?;
+        )?;
+        if !written {
+            return Err(Error::Io(io::ErrorKind::AlreadyExists.into()));
+        }
         Ok(invitation)
     }
 
@@ -827,31 +836,15 @@ impl TrustStore {
     /// # Errors
     ///
     /// [`Error::NotInvited`] when no open invitation has this secret, [`Error::Expired`] when
-    /// it expired, [`Error::Io`] when its file cannot be read or moved.
+    /// it expired, [`Error::Io`] when the storage fails; the invitation may be gone then.
     pub fn redeem(&self, secret: &[u8; 32]) -> Result<Invitation, Error> {
-        let path = self.invitation_path(&InvitationId::of(secret));
-        let claimed = file::temporary_path(&path);
-        // Renaming is the claim: only one redeemer can move the file away.
-        if let Err(error) = fs::rename(&path, &claimed) {
-            return Err(if error.kind() == io::ErrorKind::NotFound {
-                Error::NotInvited
-            } else {
-                Error::Io(error)
-            });
-        }
-        let text = fs::read_to_string(&claimed).ok();
-        // Removing the claimed file decides the claim. A rename is not enough: on Windows a
-        // redeemer that opened the file before another moved it can still move it again, but a
-        // file is removed only once.
-        if file::retried(|| fs::remove_file(&claimed)).is_err() {
-            return Err(Error::NotInvited);
-        }
-        let (expires, uses, label) = text
-            .as_deref()
-            .and_then(parse_invitation)
-            .ok_or(Error::NotInvited)?;
-        let revoked = self.revoked_path(&InvitationId::of(secret));
-        if revoked.exists() {
+        let id = InvitationId::of(secret);
+        let name = invitation_name(&id);
+        // Taking the record is the claim: what is read is what was taken, and only one redeemer
+        // gets it.
+        let record = self.storage.take(&name)?.ok_or(Error::NotInvited)?;
+        let (expires, uses, label) = parse_invitation(&record).ok_or(Error::NotInvited)?;
+        if self.is_revoked(&id)? {
             return Err(Error::NotInvited);
         }
         if self.clock.now() >= from_unix_seconds(expires) {
@@ -860,15 +853,16 @@ impl TrustStore {
         let left = uses - 1;
         if left > 0 {
             // Losing the remaining uses on a write failure fails closed.
-            let _ = write_new(
-                &path,
+            let _ = self.create(
+                &name,
                 &invitation_text(from_unix_seconds(expires), left, &label),
             );
-            // A revocation that came while the file was claimed wins: either it sees this
-            // file and removes it, or this sees its record and does.
-            if revoked.exists() {
-                let _ = fs::remove_file(&path);
-                return Err(Error::NotInvited);
+            // A revocation that came while the record was claimed wins: either it sees this
+            // record and removes it, or this sees its mark and does. Not knowing is as revoked.
+            let revoked = self.is_revoked(&id);
+            if !matches!(revoked, Ok(false)) {
+                let _ = self.storage.take(&name);
+                return Err(revoked.err().unwrap_or(Error::NotInvited));
             }
         }
         Ok(Invitation {
@@ -883,31 +877,24 @@ impl TrustStore {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the directory cannot be read.
+    /// [`Error::Io`] when the storage cannot list them.
     pub fn invitations(&self) -> Result<Vec<InvitationEntry>, Error> {
-        let directory = self.root.join("invitations");
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(Error::Io(error)),
-        };
         let mut found = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(Error::Io)?.path();
-            let Some(id) = path
-                .extension()
-                .filter(|extension| *extension == "inv")
-                .and_then(|_| path.file_stem())
-                .and_then(|stem| stem.to_str())
+        for name in self.storage.list(INVITATIONS)? {
+            let Some(id) = name
+                .strip_suffix(".inv")
                 .filter(|stem| is_hex_name(stem))
                 .and_then(|stem| stem.parse::<InvitationId>().ok())
             else {
                 continue;
             };
-            if let Some((expires, uses, label)) = fs::read_to_string(&path)
+            if let Some((expires, uses, label)) = self
+                .storage
+                .read(&invitation_name(&id))
                 .ok()
+                .flatten()
                 .as_deref()
-                .and_then(parse_invitation)
+                .and_then(|record| parse_invitation(record))
             {
                 found.push(InvitationEntry {
                     id,
@@ -922,25 +909,19 @@ impl TrustStore {
     }
 
     /// Revokes an invitation; `true` when it was open. A redemption in flight when it is
-    /// revoked fails, and its remaining uses are not restored: a `<64 hex>.revoked` file
-    /// records the revocation before the invitation file goes.
+    /// revoked fails, and its remaining uses are not restored: a `<64 hex>.revoked` record
+    /// marks the revocation before the invitation goes.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the revocation cannot be recorded or the file removed.
+    /// [`Error::Io`] when the revocation cannot be recorded or the invitation removed.
     pub fn revoke_invitation(&self, id: &InvitationId) -> Result<bool, Error> {
-        fs::create_dir_all(self.root.join("invitations")).map_err(Error::Io)?;
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.revoked_path(id))
-            .map_err(Error::Io)?;
-        match file::retried(|| fs::remove_file(self.invitation_path(id))) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(Error::Io(error)),
-        }
+        self.create(&revoked_name(id), "")?;
+        Ok(self.storage.take(&invitation_name(id))?.is_some())
+    }
+
+    fn is_revoked(&self, id: &InvitationId) -> Result<bool, Error> {
+        Ok(self.storage.read(&revoked_name(id))?.is_some())
     }
 
     /// Records `new` as the pending successor of the accepted key `old`, replacing a successor
@@ -952,7 +933,7 @@ impl TrustStore {
     /// [`Error::NotAccepted`] when `old` is not accepted or is already retiring;
     /// [`Error::AlreadyAccepted`] when `new` is accepted; [`Error::SuccessorTaken`] when `new` is
     /// the pending successor of another key that is still accepted; [`Error::Material`] when `new` is not
-    /// valid or is `old`; [`Error::Io`] on write failure.
+    /// valid or is `old`; [`Error::Io`] when the storage fails.
     pub fn announce_successor(&self, old: &PeerId, new: &KeyMaterial) -> Result<(), Error> {
         new.check()?;
         let new_id = new.id();
@@ -960,40 +941,34 @@ impl TrustStore {
             return Err(Error::Material);
         }
         let entry = self
-            .current(old)
+            .load_current(old)?
             .filter(|entry| entry.retires.is_none())
             .ok_or(Error::NotAccepted)?;
-        if self.existing("accepted", &new_id).is_some() {
+        if self.exists(ACCEPTED, &new_id)? {
             return Err(Error::AlreadyAccepted);
         }
         // Another accepted key that announced `new` keeps it: overwriting would let a peer that
         // learned someone else's successor claim it, and promoting it would retire the wrong key.
-        if self.successor_key(&new_id).is_some()
-            && self
-                .read("successors", &new_id)
-                .and_then(|pending| pending.predecessor)
-                .is_some_and(|predecessor| predecessor != *old)
+        if self
+            .load_pending(&new_id)?
+            .is_some_and(|(predecessor, _)| predecessor != *old)
         {
             return Err(Error::SuccessorTaken);
         }
         if let Some(previous) = entry.successor
             && previous != new_id
             && self
-                .read("successors", &previous)
+                .read(SUCCESSORS, &previous)
                 .is_some_and(|pending| pending.predecessor == Some(*old))
         {
-            let _ = fs::remove_file(self.path("successors", &previous));
+            let _ = self.storage.take(&key_name(SUCCESSORS, &previous));
         }
-        fs::create_dir_all(self.root.join("successors")).map_err(Error::Io)?;
-        let text = format!(
-            "Predecessor: {}\nMethod: {}\n{}",
-            old.hex(),
-            new.method,
-            pem::encode(&new.label, &new.bytes)
-        );
-        replace(&self.path("successors", &new_id), &text).map_err(Error::Io)?;
-        let path = self.existing("accepted", old).ok_or(Error::NotAccepted)?;
-        replace(&path, &accepted_text(&entry.key, Some(&new_id), None)).map_err(Error::Io)?;
+        self.replace(
+            &key_name(SUCCESSORS, &new_id),
+            &successor_text(old, None, new),
+        )?;
+        self.replace_accepted(old, &accepted_text(&entry.key, Some(&new_id), None))?
+            .ok_or(Error::NotAccepted)?;
         self.push_event(RotationEvent::Announced {
             old: *old,
             new: new_id,
@@ -1004,11 +979,23 @@ impl TrustStore {
     /// The key of `new` when it is the pending successor of a key that is still accepted, not
     /// retiring, and names it.
     pub fn successor_key(&self, new: &PeerId) -> Option<KeyMaterial> {
-        let pending = self.read("successors", new)?;
-        let old = pending.predecessor?;
-        self.current(&old)
+        let (_, pending) = self.load_pending(new).ok()??;
+        Some(pending.key)
+    }
+
+    /// The pending successor `new` and the key that announced it, which is still accepted, is not
+    /// retiring and names it.
+    fn load_pending(&self, new: &PeerId) -> Result<Option<(PeerId, Entry)>, Error> {
+        let Some(pending) = self.load(SUCCESSORS, new)? else {
+            return Ok(None);
+        };
+        let Some(old) = pending.predecessor else {
+            return Ok(None);
+        };
+        Ok(self
+            .load_current(&old)?
             .filter(|entry| entry.retires.is_none() && entry.successor == Some(*new))
-            .map(|_| pending.key)
+            .map(|_| (old, pending)))
     }
 
     /// Records that the holder of the pending successor `new` proved it in a handshake (a
@@ -1018,25 +1005,17 @@ impl TrustStore {
     /// # Errors
     ///
     /// [`Error::NoSuccessor`] when `new` is not the pending successor of an accepted key;
-    /// [`Error::Io`] on write failure.
+    /// [`Error::Io`] when the storage fails.
     pub fn prove_successor(&self, new: &PeerId) -> Result<(), Error> {
-        let key = self.successor_key(new).ok_or(Error::NoSuccessor)?;
-        let pending = self.read("successors", new).ok_or(Error::NoSuccessor)?;
+        let (old, pending) = self.load_pending(new)?.ok_or(Error::NoSuccessor)?;
         if pending.proven.is_some() {
             return Ok(());
         }
-        let old = pending.predecessor.ok_or(Error::NoSuccessor)?;
-        let text = format!(
-            "Predecessor: {}
-Method: {}
-Proven: {}
-{}",
-            old.hex(),
-            key.method,
-            unix_seconds(self.clock.now()),
-            pem::encode(&key.label, &key.bytes)
-        );
-        replace(&self.path("successors", new), &text).map_err(Error::Io)
+        let proven = unix_seconds(self.clock.now());
+        self.replace(
+            &key_name(SUCCESSORS, new),
+            &successor_text(&old, Some(proven), &pending.key),
+        )
     }
 
     /// Accepts the pending successor `new` and gives its predecessor a retirement time
@@ -1048,34 +1027,25 @@ Proven: {}
     ///
     /// [`Error::NoSuccessor`] when `new` is not the pending successor of an accepted key;
     /// [`Error::NotProven`] when nobody proved it and [`RotationOptions::allow_unproven`] is not
-    /// set; [`Error::Io`] on write failure.
+    /// set; [`Error::Io`] when the storage fails.
     pub fn promote_successor(&self, new: &PeerId) -> Result<PeerId, Error> {
-        let key = self.successor_key(new).ok_or(Error::NoSuccessor)?;
-        if !self.rotation.allow_unproven
-            && self
-                .read("successors", new)
-                .is_none_or(|pending| pending.proven.is_none())
-        {
+        let (old, pending) = self.load_pending(new)?.ok_or(Error::NoSuccessor)?;
+        if !self.rotation.allow_unproven && pending.proven.is_none() {
             return Err(Error::NotProven);
         }
-        let old = self
-            .read("successors", new)
-            .and_then(|entry| entry.predecessor)
-            .ok_or(Error::NoSuccessor)?;
-        let old_entry = self.current(&old).ok_or(Error::NoSuccessor)?;
-        match self.write_accepted(&key) {
+        let old_entry = self.load_current(&old)?.ok_or(Error::NoSuccessor)?;
+        match self.write_accepted(&pending.key) {
             Ok(()) | Err(Error::AlreadyAccepted) => {}
             Err(error) => return Err(error),
         }
         let retires =
             unix_seconds(self.clock.now()).saturating_add(self.rotation.retire_after.as_secs());
-        let path = self.existing("accepted", &old).ok_or(Error::NoSuccessor)?;
-        replace(
-            &path,
+        self.replace_accepted(
+            &old,
             &accepted_text(&old_entry.key, Some(new), Some(retires)),
-        )
-        .map_err(Error::Io)?;
-        let _ = fs::remove_file(self.path("successors", new));
+        )?
+        .ok_or(Error::NoSuccessor)?;
+        let _ = self.storage.take(&key_name(SUCCESSORS, new));
         self.push_event(RotationEvent::Promoted {
             old,
             new: *new,
@@ -1088,16 +1058,15 @@ Proven: {}
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the directory cannot be read.
+    /// [`Error::Io`] when the storage cannot list them.
     pub fn successors(&self) -> Result<Vec<Successor>, Error> {
         Ok(self
-            .list("successors")?
+            .list(SUCCESSORS)?
             .into_iter()
-            .filter(|new| self.successor_key(new).is_some())
             .filter_map(|new| {
-                let pending = self.read("successors", &new)?;
+                let (old, pending) = self.load_pending(&new).ok()??;
                 Some(Successor {
-                    old: pending.predecessor?,
+                    old,
                     new,
                     proven: pending.proven.map(from_unix_seconds),
                 })
@@ -1109,13 +1078,13 @@ Proven: {}
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the directory cannot be read.
+    /// [`Error::Io`] when the storage cannot list them.
     pub fn retiring(&self) -> Result<Vec<Retiring>, Error> {
         Ok(self
-            .list("accepted")?
+            .list(ACCEPTED)?
             .into_iter()
             .filter_map(|id| {
-                let entry = self.read("accepted", &id)?;
+                let entry = self.read(ACCEPTED, &id)?;
                 Some(Retiring {
                     id,
                     successor: entry.successor,
@@ -1126,7 +1095,7 @@ Proven: {}
     }
 
     /// The rotation events since the last call, oldest first. Only events of this process are
-    /// kept, at most 1024; the on-disk state is in [`successors`](TrustStore::successors) and
+    /// kept, at most 1024; the stored state is in [`successors`](TrustStore::successors) and
     /// [`retiring`](TrustStore::retiring).
     pub fn take_rotation_events(&self) -> Vec<RotationEvent> {
         self.events
@@ -1144,93 +1113,124 @@ Proven: {}
         events.push_back(event);
     }
 
-    /// Writes `key` as accepted and current: new, or over a retired file.
+    /// Writes `key` as accepted and current: new, or over a retired record or one that is not sound.
     fn write_current(&self, key: &KeyMaterial) -> Result<(), Error> {
-        if self.is_accepted(&key.id()) {
+        let name = key_name(ACCEPTED, &key.id());
+        // One read decides: of two acceptances at once, the one that creates the record wins, and
+        // the other never writes over it.
+        let Some(record) = self.storage.read(&name)? else {
+            return self.write_accepted(key);
+        };
+        if sound(&record, &key.id()).is_some_and(|entry| self.is_current(&entry)) {
             return Err(Error::AlreadyAccepted);
         }
-        match self.existing("accepted", &key.id()) {
-            Some(path) => replace(&path, &accepted_text(key, None, None)).map_err(Error::Io),
-            None => self.write_accepted(key),
-        }
+        self.replace(&name, &accepted_text(key, None, None))
     }
 
     fn write_accepted(&self, key: &KeyMaterial) -> Result<(), Error> {
-        match write_new(
-            &self.path("accepted", &key.id()),
+        if self.create(
+            &key_name(ACCEPTED, &key.id()),
             &accepted_text(key, None, None),
-        ) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(Error::AlreadyAccepted)
-            }
-            Err(error) => Err(Error::Io(error)),
+        )? {
+            Ok(())
+        } else {
+            Err(Error::AlreadyAccepted)
         }
+    }
+
+    /// Writes `text` over the accepted record of `id`; `None`, writing nothing, when there is none.
+    fn replace_accepted(&self, id: &PeerId, text: &str) -> Result<Option<()>, Error> {
+        if !self.exists(ACCEPTED, id)? {
+            return Ok(None);
+        }
+        self.replace(&key_name(ACCEPTED, id), text).map(Some)
     }
 
     /// The accepted entry for `id` when it is sound and not past its retirement time.
-    fn current(&self, id: &PeerId) -> Option<Entry> {
-        let entry = self.read("accepted", id)?;
-        match entry.retires {
-            Some(retires) if self.clock.now() >= from_unix_seconds(retires) => None,
-            _ => Some(entry),
-        }
+    fn load_current(&self, id: &PeerId) -> Result<Option<Entry>, Error> {
+        Ok(self
+            .load(ACCEPTED, id)?
+            .filter(|entry| self.is_current(entry)))
     }
 
-    /// The sound entry for `id` in `section`: its file parses and its key hashes to `id`.
+    /// Whether an accepted entry is not past its retirement time.
+    fn is_current(&self, entry: &Entry) -> bool {
+        entry
+            .retires
+            .is_none_or(|retires| self.clock.now() < from_unix_seconds(retires))
+    }
+
+    /// [`load_current`](Self::load_current), a storage that fails having none.
+    fn current(&self, id: &PeerId) -> Option<Entry> {
+        self.load_current(id).ok().flatten()
+    }
+
+    /// The [`sound`] entry for `id` in `section`.
+    fn load(&self, section: &str, id: &PeerId) -> Result<Option<Entry>, Error> {
+        Ok(self
+            .storage
+            .read(&key_name(section, id))?
+            .and_then(|record| sound(&record, id)))
+    }
+
+    /// [`load`](Self::load), a storage that fails having none.
     fn read(&self, section: &str, id: &PeerId) -> Option<Entry> {
-        let text = fs::read_to_string(self.existing(section, id)?).ok()?;
-        parse(&text).filter(|entry| entry.key.id() == *id)
+        self.load(section, id).ok().flatten()
+    }
+
+    /// Whether there is a record for `id` in `section`, sound or not.
+    fn exists(&self, section: &str, id: &PeerId) -> Result<bool, Error> {
+        Ok(self.storage.read(&key_name(section, id))?.is_some())
     }
 
     fn list(&self, section: &str) -> Result<Vec<PeerId>, Error> {
-        let entries = match fs::read_dir(self.root.join(section)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(Error::Io(error)),
-        };
-        let mut ids = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(Error::Io)?.path();
-            if path.extension().is_some_and(|extension| extension == "pem")
-                && let Some(Ok(id)) = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .filter(|stem| is_hex_name(stem))
-                    .map(str::parse::<PeerId>)
-                && !ids.contains(&id)
-            {
-                ids.push(id);
-            }
-        }
+        let mut ids: Vec<PeerId> = self
+            .storage
+            .list(section)?
+            .iter()
+            .filter_map(|name| name.strip_suffix(".pem"))
+            .filter(|stem| is_hex_name(stem))
+            .filter_map(|stem| stem.parse().ok())
+            .collect();
         ids.sort();
+        ids.dedup();
         Ok(ids)
     }
 
-    fn path(&self, section: &str, id: &PeerId) -> PathBuf {
-        self.root.join(section).join(format!("{}.pem", id.hex()))
+    /// Writes a new record; `false` when one is there.
+    fn create(&self, name: &str, text: &str) -> Result<bool, Error> {
+        Ok(self
+            .storage
+            .create(name, text.as_bytes(), Access::Default)?)
     }
 
-    fn revoked_path(&self, id: &InvitationId) -> PathBuf {
-        self.root
-            .join("invitations")
-            .join(format!("{}.revoked", id.hex()))
-    }
-
-    fn invitation_path(&self, id: &InvitationId) -> PathBuf {
-        self.root
-            .join("invitations")
-            .join(format!("{}.inv", id.hex()))
-    }
-
-    /// The file for `id` in `section`, when it exists.
-    fn existing(&self, section: &str, id: &PeerId) -> Option<PathBuf> {
-        let path = self.path(section, id);
-        path.is_file().then_some(path)
+    fn replace(&self, name: &str, text: &str) -> Result<(), Error> {
+        Ok(self
+            .storage
+            .replace(name, text.as_bytes(), Access::Default)?)
     }
 }
 
-/// Whether `stem` is a file name this store writes: 64 lowercase hexadecimal characters.
+/// The entry a record for `id` holds, when it parses and its key hashes to `id`.
+fn sound(record: &[u8], id: &PeerId) -> Option<Entry> {
+    parse(record).filter(|entry| entry.key.id() == *id)
+}
+
+/// The name of the record of the key `id` in `section`.
+fn key_name(section: &str, id: &PeerId) -> String {
+    format!("{section}/{}.pem", id.hex())
+}
+
+fn invitation_name(id: &InvitationId) -> String {
+    format!("{INVITATIONS}/{}.inv", id.hex())
+}
+
+/// The record that marks an invitation as revoked.
+fn revoked_name(id: &InvitationId) -> String {
+    format!("{INVITATIONS}/{}.revoked", id.hex())
+}
+
+/// Whether `stem` is a record name this store writes: 64 lowercase hexadecimal characters.
 fn is_hex_name(stem: &str) -> bool {
     stem.len() == 64 && HEXLOWER.decode_mut(stem.as_bytes(), &mut [0u8; 32]).is_ok()
 }
@@ -1252,7 +1252,7 @@ pub(crate) fn source_key(address: IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
-/// An accepted file: `Method:`, then `Successor:` and `Retires:` when set, then the PEM block.
+/// An accepted record: `Method:`, then `Successor:` and `Retires:` when set, then the PEM block.
 fn accepted_text(key: &KeyMaterial, successor: Option<&PeerId>, retires: Option<u64>) -> String {
     let mut text = format!("Method: {}\n", key.method);
     if let Some(successor) = successor {
@@ -1260,6 +1260,16 @@ fn accepted_text(key: &KeyMaterial, successor: Option<&PeerId>, retires: Option<
     }
     if let Some(retires) = retires {
         text.push_str(&format!("Retires: {retires}\n"));
+    }
+    text.push_str(&pem::encode(&key.label, &key.bytes));
+    text
+}
+
+/// A successor record: `Predecessor:`, `Method:` and, once proven, `Proven:`, then the PEM block.
+fn successor_text(old: &PeerId, proven: Option<u64>, key: &KeyMaterial) -> String {
+    let mut text = format!("Predecessor: {}\nMethod: {}\n", old.hex(), key.method);
+    if let Some(proven) = proven {
+        text.push_str(&format!("Proven: {proven}\n"));
     }
     text.push_str(&pem::encode(&key.label, &key.bytes));
     text
@@ -1273,9 +1283,10 @@ fn invitation_text(expires: SystemTime, uses: u32, label: &str) -> String {
     text
 }
 
-/// `(expires, uses, label)` of an invitation file; `None` unless `Expires:` and a positive
+/// `(expires, uses, label)` of an invitation record; `None` unless `Expires:` and a positive
 /// `Uses:` are present.
-fn parse_invitation(text: &str) -> Option<(u64, u32, String)> {
+fn parse_invitation(record: &[u8]) -> Option<(u64, u32, String)> {
+    let text = core::str::from_utf8(record).ok()?;
     let (mut expires, mut uses, mut label) = (None, None, String::new());
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("Expires: ") {
@@ -1289,8 +1300,9 @@ fn parse_invitation(text: &str) -> Option<(u64, u32, String)> {
     Some((expires?, uses?, label))
 }
 
-/// Reads a store file: header lines, then one PEM block.
-fn parse(text: &str) -> Option<Entry> {
+/// Reads a key record: header lines, then one PEM block.
+fn parse(record: &[u8]) -> Option<Entry> {
+    let text = core::str::from_utf8(record).ok()?;
     let pem::Block {
         headers,
         label,
@@ -1298,13 +1310,16 @@ fn parse(text: &str) -> Option<Entry> {
         ..
     } = pem::decode(text)?;
     let mut method = None;
-    let (mut source, mut successor, mut retires) = (None, None, None);
+    let (mut source, mut since) = (None, None);
+    let (mut successor, mut retires) = (None, None);
     let (mut predecessor, mut proven) = (None, None);
     for line in headers {
         if let Some(value) = line.strip_prefix("Method: ") {
             method = Some(value.trim());
         } else if let Some(value) = line.strip_prefix("Source: ") {
             source = value.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix("Since: ") {
+            since = value.trim().parse().ok();
         } else if let Some(value) = line.strip_prefix("Successor: ") {
             successor = Some(value.trim().parse().ok()?);
         } else if let Some(value) = line.strip_prefix("Retires: ") {
@@ -1318,19 +1333,10 @@ fn parse(text: &str) -> Option<Entry> {
     Some(Entry {
         key: KeyMaterial::new(method?, label, bytes).ok()?,
         source,
+        since,
         successor,
         retires,
         predecessor,
         proven,
     })
-}
-
-/// Writes `text` to `path` unless it exists, atomically.
-fn write_new(path: &Path, text: &str) -> io::Result<()> {
-    file::write_new(path, text.as_bytes(), Access::Default)
-}
-
-/// Writes `text` to `path`, replacing what is there, atomically.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
-    file::replace(path, text.as_bytes(), Access::Default)
 }

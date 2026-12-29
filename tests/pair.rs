@@ -51,17 +51,15 @@ fn key(seed: u8) -> KeyMaterial {
 
 /// The responder's world: a store, a desk and a hand-moved clock.
 struct Responder {
-    _directory: tempfile::TempDir,
     store: TrustStore,
     desk: PairingDesk,
     hand: Hand,
 }
 
 fn fresh() -> Responder {
-    let directory = tempfile::tempdir().unwrap();
     let hand = Hand::new();
     let store = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(coqui_peer::storage::Memory::default())
         .clock(hand.clock())
         .build()
         .unwrap();
@@ -70,12 +68,7 @@ fn fresh() -> Responder {
         .clock(hand.clock())
         .build()
         .unwrap();
-    Responder {
-        _directory: directory,
-        store,
-        desk,
-        hand,
-    }
+    Responder { store, desk, hand }
 }
 
 /// The world with a desk as `configure` builds it.

@@ -97,6 +97,10 @@ jobs:
             flags: "--no-default-features --features tokio"
           - name: "coqui-transport"
             flags: "--no-default-features --features coqui-transport"
+          - name: "folder"
+            flags: "--no-default-features --features folder"
+          - name: "storage-rules"
+            flags: "--no-default-features --features storage-rules"
     steps:
       - uses: actions/checkout@v4
         with:

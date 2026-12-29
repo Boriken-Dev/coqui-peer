@@ -16,7 +16,8 @@ pub mod asynch;
 mod clock;
 mod drive;
 mod error;
-pub mod file;
+#[cfg(feature = "folder")]
+mod file;
 mod id;
 mod key;
 mod method;

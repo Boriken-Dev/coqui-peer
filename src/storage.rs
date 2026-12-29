@@ -119,7 +119,8 @@ pub enum Access {
 ///
 /// A failure is an error, never an empty answer: `Ok(None)` states that there is no record. After
 /// an error a write may have happened or not, and a record being taken may be gone, but nobody else
-/// got it.
+/// got it. The error is handed on as it is, its kind, text and source included
+/// ([`Error::Io`](crate::Error::Io) holds it), so a storage can say that the key store is locked.
 ///
 /// `rules::check` (feature `storage-rules`) tests these within one process.
 pub trait Storage: Send + Sync {

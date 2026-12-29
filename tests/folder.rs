@@ -8,6 +8,11 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use coqui_peer::storage::{Access, Folder, Storage};
+use coqui_peer::{KeyMaterial, TrustStore};
+
+fn key(seed: u8) -> KeyMaterial {
+    KeyMaterial::new("example", "PUBLIC KEY", vec![seed; 40]).unwrap()
+}
 
 fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(directory)
@@ -178,6 +183,7 @@ mod another {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+    use coqui_peer::TrustStore;
     use coqui_peer::storage::{Access, Folder, Storage};
 
     const FOLDER: &str = "COQUI_PEER_TEST_FOLDER";
@@ -251,17 +257,24 @@ mod another {
         won.join(" ")
     }
 
+    fn done<T>(result: Result<T, coqui_peer::Error>) -> String {
+        result.map_or_else(|error| error.to_string(), |_| "done".to_owned())
+    }
+
     #[test]
     #[ignore = "what the other tests start as a process of its own"]
     fn process() {
         let Some(folder) = std::env::var_os(FOLDER).map(Folder::at) else {
             return;
         };
+        let store = TrustStore::open(folder.clone());
         for line in std::io::stdin().lines() {
             let line = line.unwrap();
             let words: Vec<&str> = line.split(' ').collect();
             let answer = match words[..] {
                 ["ready"] => "ready".to_owned(),
+                ["accept", seed] => done(store.accept(&super::key(seed.parse().unwrap()).id())),
+                ["remove", seed] => done(store.remove(&super::key(seed.parse().unwrap()).id())),
                 [what, rounds] => win(&folder, what, rounds.parse().unwrap()),
                 _ => panic!("{line}?"),
             };
@@ -291,4 +304,21 @@ fn of_concurrent_processes_one_creates_and_one_takes() {
         both_won += usize::from(!mine.is_empty() && !theirs.is_empty());
     }
     assert!(both_won > 0, "the processes never ran at the same time");
+}
+
+#[test]
+fn a_peer_another_process_accepts_or_removes_is_seen_by_an_open_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = TrustStore::open(Folder::at(directory.path()));
+    let mut other = another::Process::start(directory.path());
+    let peer = key(1);
+    store.record_waiting(&peer, None);
+    assert!(!store.is_accepted(&peer.id()));
+    assert_eq!(other.ask("accept 1"), "done");
+    assert!(store.is_accepted(&peer.id()));
+    assert_eq!(store.accepted_key(&peer.id()), Some(peer.clone()));
+    assert!(store.waiting().unwrap().is_empty());
+    assert_eq!(other.ask("remove 1"), "done");
+    assert!(!store.is_accepted(&peer.id()));
+    assert!(store.accepted().unwrap().is_empty());
 }

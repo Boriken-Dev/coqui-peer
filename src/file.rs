@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use crate::storage::Access;
+use crate::storage::Access;
 
 /// Writes `contents` to `path` unless a file is there, atomically: a hard link from a synced
 /// temporary file, which fails when `path` exists, so an existing file is never replaced and
@@ -89,7 +89,8 @@ pub(crate) fn lock(file: &fs::File) -> io::Result<()> {
 /// Runs `operation`, and on Windows runs it again while it fails with `PermissionDenied`, for
 /// up to about a second: a file another handle holds open without delete sharing (a scanner
 /// that opens a file just written, a concurrent rename of it) cannot be renamed, linked or
-/// removed meanwhile, nor can one that is being removed be opened, and the call fails with `ERROR_ACCESS_DENIED`.
+/// removed meanwhile, nor can one that is being removed be opened, and the call fails with
+/// `ERROR_ACCESS_DENIED`.
 pub(crate) fn retried<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut wait = core::time::Duration::from_millis(2);
     loop {

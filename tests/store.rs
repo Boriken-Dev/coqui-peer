@@ -1,28 +1,65 @@
 //! The waiting queue is bounded per source, remembers the source, and keeps each method's
 //! key material as given; invitations redeem once, and successor keys replace accepted ones.
+//! Each test runs over every storage of the crate.
+
+mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use common::{New, Place, over_each_storage};
+use coqui_peer::storage::Access;
 use coqui_peer::{
     Clock, Error, InvitationOptions, KeyMaterial, PeerId, Random, RotationEvent, RotationOptions,
     TrustStore, WaitingLimits,
 };
 
-fn builder() -> (tempfile::TempDir, coqui_peer::TrustStoreBuilder) {
-    let directory = tempfile::tempdir().unwrap();
+fn builder(new: New) -> (Place, coqui_peer::TrustStoreBuilder) {
+    let place = new();
     // Most of these tests record in one instant: the rate limit has a test of its own.
     let builder = TrustStore::builder()
-        .state_dir(directory.path())
+        .shared_storage(place.storage.clone())
         .record_interval(Duration::ZERO);
-    (directory, builder)
+    (place, builder)
 }
 
-fn store() -> (tempfile::TempDir, TrustStore) {
-    let (directory, builder) = builder();
-    (directory, builder.build().unwrap())
+fn store(new: New) -> (Place, TrustStore) {
+    let (place, builder) = builder(new);
+    (place, builder.build().unwrap())
+}
+
+over_each_storage! {
+    concurrent_acceptances_of_one_peer_succeed_once
+    pairing_moves_a_waiting_peer_to_accepted
+    keys_of_several_methods_live_side_by_side
+    a_record_that_does_not_hash_to_its_name_is_not_accepted
+    one_source_filling_its_cap_does_not_block_another
+    a_store_can_be_told_to_replace_the_oldest_of_a_full_source
+    a_store_records_one_new_peer_of_a_source_per_interval
+    settings_survive_a_change_of_limits
+    the_total_cap_stops_recording
+    the_rerecord_interval_holds_per_source
+    oversized_or_malformed_keys_are_not_recorded
+    ipv6_sources_in_one_64_share_a_cap
+    ipv4_sources_keep_a_cap_each
+    ipv4_mapped_ipv6_sources_count_as_ipv4
+    the_ipv6_prefix_is_configurable
+    an_invitation_redeems_once
+    an_invitation_with_uses_counts_them_down
+    concurrent_redemptions_of_one_use_succeed_once
+    an_expired_invitation_is_refused_and_removed
+    a_revoked_invitation_cannot_be_redeemed
+    meaningless_invitation_options_are_errors
+    a_successor_is_promoted_and_the_old_key_retires
+    the_retire_window_is_an_option
+    removing_a_key_drops_its_pending_successor
+    a_new_announcement_replaces_the_pending_successor
+    an_accepted_key_cannot_claim_another_keys_successor
+    a_retired_key_that_pairs_again_is_accepted_again
+    a_revocation_wins_over_redemptions_in_flight
+    a_successor_is_promoted_only_once_proven_unless_allowed
 }
 
 fn key(method: &str, seed: u8) -> KeyMaterial {
@@ -34,9 +71,8 @@ fn record(store: &TrustStore, key: &KeyMaterial, source: &str) {
     store.record_waiting(key, Some(source));
 }
 
-#[test]
-fn pairing_moves_a_waiting_peer_to_accepted() {
-    let (_directory, store) = store();
+fn pairing_moves_a_waiting_peer_to_accepted(new: New) {
+    let (_place, store) = store(new);
     let peer = key("example", 1);
     record(&store, &peer, "192.0.2.1:1000");
     let waiting = store.waiting().unwrap();
@@ -58,9 +94,8 @@ fn pairing_moves_a_waiting_peer_to_accepted() {
     assert!(matches!(store.accept(&peer.id()), Err(Error::NotWaiting)));
 }
 
-#[test]
-fn keys_of_several_methods_live_side_by_side() {
-    let (_directory, store) = store();
+fn keys_of_several_methods_live_side_by_side(new: New) {
+    let (_place, store) = store(new);
     let (one, two) = (key("alpha", 1), key("beta", 2));
     store.accept_key(&one).unwrap();
     store.accept_key(&two).unwrap();
@@ -69,24 +104,24 @@ fn keys_of_several_methods_live_side_by_side() {
     assert_eq!(store.accepted_key(&two.id()).unwrap().method, "beta");
 }
 
-#[test]
-fn a_file_that_does_not_hash_to_its_name_is_not_accepted() {
-    let (directory, store) = store();
+fn a_record_that_does_not_hash_to_its_name_is_not_accepted(new: New) {
+    let (place, store) = store(new);
     let (real, other) = (key("example", 1), key("example", 2));
     store.accept_key(&other).unwrap();
-    let accepted = directory.path().join("peers/accepted");
-    std::fs::rename(
-        accepted.join(format!("{}.pem", other.id().hex())),
-        accepted.join(format!("{}.pem", real.id().hex())),
-    )
-    .unwrap();
+    let name = |key: &KeyMaterial| format!("accepted/{}.pem", key.id().hex());
+    let record = place.storage.take(&name(&other)).unwrap().unwrap();
+    assert!(
+        place
+            .storage
+            .create(&name(&real), &record, Access::Default)
+            .unwrap()
+    );
     assert!(!store.is_accepted(&real.id()));
     assert!(store.accepted_key(&real.id()).is_none());
 }
 
-#[test]
-fn one_source_filling_its_cap_does_not_block_another() {
-    let (_directory, store) = builder();
+fn one_source_filling_its_cap_does_not_block_another(new: New) {
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -120,9 +155,8 @@ fn one_source_filling_its_cap_does_not_block_another() {
     assert!(waiting.iter().any(|entry| entry.id == quiet.id()));
 }
 
-#[test]
-fn a_store_can_be_told_to_replace_the_oldest_of_a_full_source() {
-    let (_directory, store) = builder();
+fn a_store_can_be_told_to_replace_the_oldest_of_a_full_source(new: New) {
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -143,10 +177,9 @@ fn a_store_can_be_told_to_replace_the_oldest_of_a_full_source() {
     assert!(waiting.iter().all(|entry| entry.id != noisy[0].id()));
 }
 
-#[test]
-fn a_store_records_one_new_peer_of_a_source_per_interval() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = TrustStore::open(directory.path()).unwrap();
+fn a_store_records_one_new_peer_of_a_source_per_interval(new: New) {
+    let place = new();
+    let store = TrustStore::open(place.storage.clone());
     for seed in 0..5 {
         record(&store, &key("example", seed), "192.0.2.1:1000");
     }
@@ -155,9 +188,8 @@ fn a_store_records_one_new_peer_of_a_source_per_interval() {
     assert_eq!(store.waiting().unwrap().len(), 2);
 }
 
-#[test]
-fn settings_survive_a_change_of_limits() {
-    let (_directory, store) = builder();
+fn settings_survive_a_change_of_limits(new: New) {
+    let (_place, store) = builder(new);
     let store = store
         .when_full(coqui_peer::WhenFull::ReplaceOldest)
         .limits({
@@ -176,9 +208,8 @@ fn settings_survive_a_change_of_limits() {
     assert_eq!(waiting[0].id, key("example", 1).id());
 }
 
-#[test]
-fn the_total_cap_stops_recording() {
-    let (_directory, store) = builder();
+fn the_total_cap_stops_recording(new: New) {
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -195,9 +226,8 @@ fn the_total_cap_stops_recording() {
     assert_eq!(store.waiting().unwrap().len(), 2);
 }
 
-#[test]
-fn the_rerecord_interval_holds_per_source() {
-    let (_directory, store) = store();
+fn the_rerecord_interval_holds_per_source(new: New) {
+    let (_place, store) = store(new);
     let peer = key("example", 1);
     record(&store, &peer, "192.0.2.1:1000");
     store.remove(&peer.id()).unwrap();
@@ -210,9 +240,8 @@ fn the_rerecord_interval_holds_per_source() {
     assert_eq!(waiting[0].source, Some("192.0.2.2:2000".parse().unwrap()));
 }
 
-#[test]
-fn oversized_or_malformed_keys_are_not_recorded() {
-    let (_directory, store) = store();
+fn oversized_or_malformed_keys_are_not_recorded(new: New) {
+    let (_place, store) = store(new);
     let huge = KeyMaterial {
         method: "example".to_owned(),
         label: "PUBLIC KEY".to_owned(),
@@ -230,8 +259,8 @@ fn oversized_or_malformed_keys_are_not_recorded() {
 }
 
 /// The waiting entries after one peer is recorded from each of `sources`, two per source at most.
-fn record_from_each(sources: &[&str]) -> Vec<coqui_peer::WaitingEntry> {
-    let (_directory, store) = builder();
+fn record_from_each(new: New, sources: &[&str]) -> Vec<coqui_peer::WaitingEntry> {
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -248,14 +277,16 @@ fn record_from_each(sources: &[&str]) -> Vec<coqui_peer::WaitingEntry> {
     store.waiting().unwrap()
 }
 
-#[test]
-fn ipv6_sources_in_one_64_share_a_cap() {
-    let waiting = record_from_each(&[
-        "[2001:db8:1:2::1]:1000",
-        "[2001:db8:1:2::2]:1000",
-        "[2001:db8:1:2:ffff::3]:1000",
-        "[2001:db8:1:3::1]:1000",
-    ]);
+fn ipv6_sources_in_one_64_share_a_cap(new: New) {
+    let waiting = record_from_each(
+        new,
+        &[
+            "[2001:db8:1:2::1]:1000",
+            "[2001:db8:1:2::2]:1000",
+            "[2001:db8:1:2:ffff::3]:1000",
+            "[2001:db8:1:3::1]:1000",
+        ],
+    );
     assert_eq!(waiting.len(), 3);
     let in_first = waiting
         .iter()
@@ -274,34 +305,37 @@ fn ipv6_sources_in_one_64_share_a_cap() {
     );
 }
 
-#[test]
-fn ipv4_sources_keep_a_cap_each() {
-    let waiting = record_from_each(&[
-        "192.0.2.1:1000",
-        "192.0.2.2:1000",
-        "192.0.2.3:1000",
-        "192.0.2.4:1000",
-    ]);
+fn ipv4_sources_keep_a_cap_each(new: New) {
+    let waiting = record_from_each(
+        new,
+        &[
+            "192.0.2.1:1000",
+            "192.0.2.2:1000",
+            "192.0.2.3:1000",
+            "192.0.2.4:1000",
+        ],
+    );
     assert_eq!(waiting.len(), 4);
 }
 
-#[test]
-fn ipv4_mapped_ipv6_sources_count_as_ipv4() {
-    let waiting = record_from_each(&[
-        "[::ffff:192.0.2.1]:1000",
-        "[::ffff:192.0.2.2]:1000",
-        "[::ffff:192.0.2.3]:1000",
-        "192.0.2.1:2000",
-        "192.0.2.1:2001",
-    ]);
+fn ipv4_mapped_ipv6_sources_count_as_ipv4(new: New) {
+    let waiting = record_from_each(
+        new,
+        &[
+            "[::ffff:192.0.2.1]:1000",
+            "[::ffff:192.0.2.2]:1000",
+            "[::ffff:192.0.2.3]:1000",
+            "192.0.2.1:2000",
+            "192.0.2.1:2001",
+        ],
+    );
     // Three mapped addresses are three IPv4 sources; the fourth and fifth entries share
     // 192.0.2.1 with the first, so that source keeps its newest two.
     assert_eq!(waiting.len(), 4);
 }
 
-#[test]
-fn the_ipv6_prefix_is_configurable() {
-    let (_directory, store) = builder();
+fn the_ipv6_prefix_is_configurable(new: New) {
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -318,7 +352,7 @@ fn the_ipv6_prefix_is_configurable() {
     }
     assert_eq!(store.waiting().unwrap().len(), 1);
 
-    let (_directory, store) = builder();
+    let (_place, store) = builder(new);
     let store = store
         .limits({
             let mut value = WaitingLimits::default();
@@ -368,9 +402,8 @@ fn counting() -> Random {
 
 const T0: u64 = 1_800_000_000;
 
-#[test]
-fn an_invitation_redeems_once() {
-    let (directory, store) = builder();
+fn an_invitation_redeems_once(new: New) {
+    let (place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
     let invitation = store
@@ -386,12 +419,9 @@ fn an_invitation_redeems_once() {
     assert_eq!(listed[0].id, invitation.id());
     assert_eq!(listed[0].label, "kitchen tablet");
     // The secret is not written anywhere in the store.
-    let text = std::fs::read_to_string(
-        directory
-            .path()
-            .join(format!("peers/invitations/{}.inv", invitation.id())),
-    )
-    .unwrap();
+    let name = format!("invitations/{}.inv", invitation.id());
+    let record = place.storage.read(&name).unwrap().unwrap();
+    let text = String::from_utf8(record.to_vec()).unwrap();
     assert!(!text.contains(&PeerId::from_bytes(invitation.secret).hex()));
 
     let redeemed = store.redeem(&invitation.secret).unwrap();
@@ -405,9 +435,8 @@ fn an_invitation_redeems_once() {
     assert!(matches!(store.redeem(&[9; 32]), Err(Error::NotInvited)));
 }
 
-#[test]
-fn an_invitation_with_uses_counts_them_down() {
-    let (_directory, store) = store();
+fn an_invitation_with_uses_counts_them_down(new: New) {
+    let (_place, store) = store(new);
     let options = {
         let mut value = InvitationOptions::default();
         value.uses = 2;
@@ -420,9 +449,30 @@ fn an_invitation_with_uses_counts_them_down() {
     assert!(store.redeem(&invitation.secret).is_err());
 }
 
-#[test]
-fn concurrent_redemptions_of_one_use_succeed_once() {
-    let (_directory, store) = store();
+fn concurrent_acceptances_of_one_peer_succeed_once(new: New) {
+    for round in 0..20 {
+        let (_place, store) = store(new);
+        let peer = key("example", 1);
+        record(&store, &peer, "192.0.2.1:1000");
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| store.accept(&peer.id())))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let wins = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(wins, 1, "round {round}: {results:?}");
+        assert!(results.iter().all(|result| matches!(
+            result,
+            Ok(()) | Err(Error::AlreadyAccepted | Error::NotWaiting)
+        )));
+        assert!(store.is_accepted(&peer.id()));
+        assert!(store.waiting().unwrap().is_empty());
+    }
+}
+
+fn concurrent_redemptions_of_one_use_succeed_once(new: New) {
+    let (_place, store) = store(new);
     // Many rounds: the race shows only now and then.
     for round in 0..50 {
         let invitation = store
@@ -441,9 +491,8 @@ fn concurrent_redemptions_of_one_use_succeed_once() {
     }
 }
 
-#[test]
-fn an_expired_invitation_is_refused_and_removed() {
-    let (_directory, store) = builder();
+fn an_expired_invitation_is_refused_and_removed(new: New) {
+    let (_place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
     let options = {
@@ -463,9 +512,8 @@ fn an_expired_invitation_is_refused_and_removed() {
     assert!(store.invitations().unwrap().is_empty());
 }
 
-#[test]
-fn a_revoked_invitation_cannot_be_redeemed() {
-    let (_directory, store) = store();
+fn a_revoked_invitation_cannot_be_redeemed(new: New) {
+    let (_place, store) = store(new);
     let invitation = store
         .invite(&counting(), InvitationOptions::default(), "")
         .unwrap();
@@ -477,9 +525,8 @@ fn a_revoked_invitation_cannot_be_redeemed() {
     ));
 }
 
-#[test]
-fn meaningless_invitation_options_are_errors() {
-    let (_directory, store) = store();
+fn meaningless_invitation_options_are_errors(new: New) {
+    let (_place, store) = store(new);
     let zero_uses = {
         let mut value = InvitationOptions::default();
         value.uses = 0;
@@ -503,17 +550,16 @@ fn meaningless_invitation_options_are_errors() {
     }
 }
 
-#[test]
-fn a_successor_is_promoted_and_the_old_key_retires() {
-    let (_directory, store) = builder();
+fn a_successor_is_promoted_and_the_old_key_retires(new: New) {
+    let (_place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
-    let (old, new) = (key("example", 1), key("example", 2));
+    let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
-    assert!(store.successor_key(&new.id()).is_none());
-    store.announce_successor(&old.id(), &new).unwrap();
-    assert_eq!(store.successor_key(&new.id()), Some(new.clone()));
-    assert!(!store.is_accepted(&new.id()));
+    assert!(store.successor_key(&next.id()).is_none());
+    store.announce_successor(&old.id(), &next).unwrap();
+    assert_eq!(store.successor_key(&next.id()), Some(next.clone()));
+    assert!(!store.is_accepted(&next.id()));
     assert_eq!(
         store
             .successors()
@@ -521,13 +567,13 @@ fn a_successor_is_promoted_and_the_old_key_retires() {
             .iter()
             .map(|successor| (successor.old, successor.new, successor.proven))
             .collect::<Vec<_>>(),
-        [(old.id(), new.id(), None)]
+        [(old.id(), next.id(), None)]
     );
 
-    store.prove_successor(&new.id()).unwrap();
+    store.prove_successor(&next.id()).unwrap();
 
-    assert_eq!(store.promote_successor(&new.id()).unwrap(), old.id());
-    assert!(store.is_accepted(&new.id()));
+    assert_eq!(store.promote_successor(&next.id()).unwrap(), old.id());
+    assert!(store.is_accepted(&next.id()));
     assert!(store.is_accepted(&old.id()));
     assert!(store.successors().unwrap().is_empty());
     let retires = UNIX_EPOCH + Duration::from_secs(T0 + 24 * 3600);
@@ -538,18 +584,18 @@ fn a_successor_is_promoted_and_the_old_key_retires() {
             .iter()
             .map(|retiring| (retiring.id, retiring.successor, retiring.retires))
             .collect::<Vec<_>>(),
-        [(old.id(), Some(new.id()), retires)]
+        [(old.id(), Some(next.id()), retires)]
     );
     assert_eq!(
         store.take_rotation_events(),
         [
             RotationEvent::Announced {
                 old: old.id(),
-                new: new.id()
+                new: next.id()
             },
             RotationEvent::Promoted {
                 old: old.id(),
-                new: new.id(),
+                new: next.id(),
                 retires
             }
         ]
@@ -561,7 +607,7 @@ fn a_successor_is_promoted_and_the_old_key_retires() {
     hand.advance(1);
     assert!(!store.is_accepted(&old.id()));
     assert!(store.accepted_key(&old.id()).is_none());
-    assert_eq!(store.accepted().unwrap(), [new.id()]);
+    assert_eq!(store.accepted().unwrap(), [next.id()]);
     // A retiring key announces nothing.
     assert!(matches!(
         store.announce_successor(&old.id(), &key("example", 3)),
@@ -569,9 +615,8 @@ fn a_successor_is_promoted_and_the_old_key_retires() {
     ));
 }
 
-#[test]
-fn the_retire_window_is_an_option() {
-    let (_directory, store) = builder();
+fn the_retire_window_is_an_option(new: New) {
+    let (_place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store
         .clock(hand.clock())
@@ -584,39 +629,33 @@ fn the_retire_window_is_an_option() {
         .build()
         .unwrap();
     assert!(store.rotation().require_approval);
-    let (old, new) = (key("example", 1), key("example", 2));
+    let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
-    store.announce_successor(&old.id(), &new).unwrap();
-    store.prove_successor(&new.id()).unwrap();
-    store.promote_successor(&new.id()).unwrap();
+    store.announce_successor(&old.id(), &next).unwrap();
+    store.prove_successor(&next.id()).unwrap();
+    store.promote_successor(&next.id()).unwrap();
     assert!(!store.is_accepted(&old.id()));
-    assert!(store.is_accepted(&new.id()));
+    assert!(store.is_accepted(&next.id()));
 }
 
-#[test]
-fn removing_a_key_drops_its_pending_successor() {
-    let (directory, store) = store();
-    let (old, new) = (key("example", 1), key("example", 2));
+fn removing_a_key_drops_its_pending_successor(new: New) {
+    let (place, store) = store(new);
+    let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
-    store.announce_successor(&old.id(), &new).unwrap();
+    store.announce_successor(&old.id(), &next).unwrap();
     assert!(store.remove(&old.id()).unwrap());
-    assert!(store.successor_key(&new.id()).is_none());
+    assert!(store.successor_key(&next.id()).is_none());
     assert!(store.successors().unwrap().is_empty());
-    assert!(
-        !directory
-            .path()
-            .join(format!("peers/successors/{}.pem", new.id().hex()))
-            .exists()
-    );
+    let name = format!("successors/{}.pem", next.id().hex());
+    assert!(place.storage.read(&name).unwrap().is_none());
     assert!(matches!(
-        store.promote_successor(&new.id()),
+        store.promote_successor(&next.id()),
         Err(Error::NoSuccessor)
     ));
 }
 
-#[test]
-fn a_new_announcement_replaces_the_pending_successor() {
-    let (_directory, store) = store();
+fn a_new_announcement_replaces_the_pending_successor(new: New) {
+    let (_place, store) = store(new);
     let (old, first, second) = (key("example", 1), key("example", 2), key("example", 3));
     store.accept_key(&old).unwrap();
     store.announce_successor(&old.id(), &first).unwrap();
@@ -633,9 +672,8 @@ fn a_new_announcement_replaces_the_pending_successor() {
     ));
 }
 
-#[test]
-fn an_accepted_key_cannot_claim_another_keys_successor() {
-    let (_directory, store) = builder();
+fn an_accepted_key_cannot_claim_another_keys_successor(new: New) {
+    let (_place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
     let (rotating, other, successor) = (key("example", 1), key("example", 2), key("example", 3));
@@ -669,16 +707,15 @@ fn an_accepted_key_cannot_claim_another_keys_successor() {
     assert!(store.is_accepted(&other.id()));
 }
 
-#[test]
-fn a_retired_key_that_pairs_again_is_accepted_again() {
-    let (_directory, store) = builder();
+fn a_retired_key_that_pairs_again_is_accepted_again(new: New) {
+    let (_place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
-    let (old, new) = (key("example", 1), key("example", 2));
+    let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
-    store.announce_successor(&old.id(), &new).unwrap();
-    store.prove_successor(&new.id()).unwrap();
-    store.promote_successor(&new.id()).unwrap();
+    store.announce_successor(&old.id(), &next).unwrap();
+    store.prove_successor(&next.id()).unwrap();
+    store.promote_successor(&next.id()).unwrap();
     hand.advance(24 * 3600);
     assert!(!store.is_accepted(&old.id()));
     // Accepting it again (a new pairing) makes it current, not a silent no-op.
@@ -691,9 +728,8 @@ fn a_retired_key_that_pairs_again_is_accepted_again() {
     ));
 }
 
-#[test]
-fn a_revocation_wins_over_redemptions_in_flight() {
-    let (_directory, store) = store();
+fn a_revocation_wins_over_redemptions_in_flight(new: New) {
+    let (_place, store) = store(new);
     let options = {
         let mut value = InvitationOptions::default();
         value.uses = 1_000_000;
@@ -735,34 +771,33 @@ fn a_revocation_wins_over_redemptions_in_flight() {
     }
 }
 
-#[test]
-fn a_successor_is_promoted_only_once_proven_unless_allowed() {
-    let (directory, store) = builder();
+fn a_successor_is_promoted_only_once_proven_unless_allowed(new: New) {
+    let (place, store) = builder(new);
     let hand = Hand::at(T0);
     let store = store.clock(hand.clock()).build().unwrap();
-    let (old, new) = (key("example", 1), key("example", 2));
+    let (old, next) = (key("example", 1), key("example", 2));
     store.accept_key(&old).unwrap();
-    store.announce_successor(&old.id(), &new).unwrap();
+    store.announce_successor(&old.id(), &next).unwrap();
     assert!(matches!(
-        store.promote_successor(&new.id()),
+        store.promote_successor(&next.id()),
         Err(Error::NotProven)
     ));
     assert_eq!(store.successors().unwrap()[0].proven, None);
     hand.advance(5);
-    store.prove_successor(&new.id()).unwrap();
+    store.prove_successor(&next.id()).unwrap();
     hand.advance(5);
-    store.prove_successor(&new.id()).unwrap();
+    store.prove_successor(&next.id()).unwrap();
     // The first proof's time is kept.
     assert_eq!(
         store.successors().unwrap()[0].proven,
         Some(UNIX_EPOCH + Duration::from_secs(T0 + 5))
     );
-    assert_eq!(store.promote_successor(&new.id()).unwrap(), old.id());
+    assert_eq!(store.promote_successor(&next.id()).unwrap(), old.id());
 
     // An option promotes without a proof.
-    let (old, new) = (key("example", 3), key("example", 4));
+    let (old, next) = (key("example", 3), key("example", 4));
     let store = TrustStore::builder()
-        .state_dir(directory.path())
+        .shared_storage(place.storage.clone())
         .clock(hand.clock())
         .rotation({
             let mut value = RotationOptions::default();
@@ -772,8 +807,8 @@ fn a_successor_is_promoted_only_once_proven_unless_allowed() {
         .build()
         .unwrap();
     store.accept_key(&old).unwrap();
-    store.announce_successor(&old.id(), &new).unwrap();
-    assert_eq!(store.promote_successor(&new.id()).unwrap(), old.id());
+    store.announce_successor(&old.id(), &next).unwrap();
+    assert_eq!(store.promote_successor(&next.id()).unwrap(), old.id());
     assert!(matches!(
         store.prove_successor(&key("example", 9).id()),
         Err(Error::NoSuccessor)

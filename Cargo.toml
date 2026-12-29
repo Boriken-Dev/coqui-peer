@@ -29,7 +29,7 @@ pin = ["dep:spake2", "dep:hkdf", "dep:hmac", "dep:rand_core"]
 # `transport`: `PeerFrame` as a coqui-transport codec, and a coqui-transport channel as a `MessageTransport`.
 coqui-transport = ["dep:coqui-transport"]
 # `storage::Folder`: the storage in files. Without it the crate does not touch the file system.
-folder = []
+folder = ["dep:rustix"]
 # `storage::rules`: every guarantee of the `Storage` trait as a test, for an application's own storage.
 storage-rules = []
 
@@ -62,11 +62,11 @@ rand_core = { version = "0.6", default-features = false, features = ["getrandom"
 coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# File locks, which the standard library has on Android only in releases newer than `rust-version`.
-rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+# File locks, behind `folder`: the standard library has them on Android only in releases newer than `rust-version`.
+rustix = { version = "1", default-features = false, features = ["fs", "std"], optional = true }
 
 [dev-dependencies]
-# Temporary store directories.
+# Temporary directories for the folder storage.
 tempfile = "3"
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "io-util", "sync", "time"] }

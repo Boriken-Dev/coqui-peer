@@ -6,6 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use coqui_builder::Partial;
 use coqui_builder::builder::BuildError;
 use coqui_peer::pair::{DeskLimits, PairingDesk, PairingDeskSettings, PairingOptions};
+use coqui_peer::storage::Memory;
 use coqui_peer::{
     Clock, Random, RotationOptions, TrustStore, TrustStoreSettings, WaitingLimits, WaitingQueue,
     WaitingSettings, WhenFull,
@@ -32,10 +33,9 @@ fn random() -> Random {
 
 #[test]
 fn every_store_setter_reaches_the_store() {
-    let directory = tempfile::tempdir().unwrap();
     let clock = Clock::from_fn(|| UNIX_EPOCH + Duration::from_secs(9));
     let store = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(Memory::default())
         .limits(limits(3))
         .ipv6_prefix(48)
         .when_full(WhenFull::ReplaceOldest)
@@ -57,12 +57,11 @@ fn every_store_setter_reaches_the_store() {
 
 #[test]
 fn a_store_takes_a_partial_whole_and_the_last_write_wins() {
-    let directory = tempfile::tempdir().unwrap();
     let mut settings = TrustStoreSettings::default();
     settings.waiting.limits.total = 9;
     settings.rotation.require_approval = true;
     let store = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(Memory::default())
         .ipv6_prefix(32)
         .fill(Partial::from(settings))
         .limits(limits(2))
@@ -78,11 +77,10 @@ fn a_store_takes_a_partial_whole_and_the_last_write_wins() {
 
 #[test]
 fn a_store_reads_its_settings_from_text_and_a_setter_after_it_wins() {
-    let directory = tempfile::tempdir().unwrap();
     let partial: Partial<TrustStoreSettings> =
         toml::from_str("[waiting]\nipv6_prefix = 48\n[waiting.limits]\ntotal = 9\n").unwrap();
     let store = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(Memory::default())
         .fill(partial)
         .ipv6_prefix(56)
         .build()
@@ -94,32 +92,30 @@ fn a_store_reads_its_settings_from_text_and_a_setter_after_it_wins() {
 }
 
 #[test]
-fn the_directory_is_an_input_that_a_build_names_when_it_is_missing() {
+fn the_storage_is_an_input_that_a_build_names_when_it_is_missing() {
     let missing = TrustStore::builder().build().unwrap_err();
-    let BuildError::Missing(missing) = missing else {
-        panic!("a store with no directory is missing an input");
-    };
-    assert_eq!(missing.inputs(), ["state_dir"]);
+    assert_eq!(missing.inputs(), ["storage"]);
     assert!(missing.keys().is_empty());
 }
 
+#[cfg(feature = "folder")]
 #[test]
-fn a_directory_that_cannot_be_made_is_the_stores_own_error() {
+fn a_directory_that_cannot_be_made_is_an_error_of_the_first_write() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("file");
     std::fs::write(&file, b"").unwrap();
-    let error = TrustStore::builder().state_dir(&file).build().unwrap_err();
-    assert!(matches!(
-        error,
-        BuildError::Failed(coqui_peer::Error::Io(_))
-    ));
+    let folder = coqui_peer::storage::Folder::at(file.join("peers"));
+    let store = TrustStore::builder().storage(folder).build().unwrap();
+    let key = coqui_peer::KeyMaterial::new("example", "PUBLIC KEY", [1; 32]).unwrap();
+    let error = store.accept_key(&key).unwrap_err();
+    assert!(matches!(error, coqui_peer::Error::Io(_)));
+    assert!(!store.is_accepted(&key.id()));
 }
 
 #[test]
 fn a_builder_and_its_store_report_the_same_non_defaults() {
-    let directory = tempfile::tempdir().unwrap();
     let builder = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(Memory::default())
         .limits(limits(3))
         .rotation(rotation());
     let from_builder = builder.non_defaults();
@@ -131,8 +127,7 @@ fn a_builder_and_its_store_report_the_same_non_defaults() {
 
 #[test]
 fn open_is_the_builder_with_every_setting_at_its_default() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = TrustStore::open(directory.path()).unwrap();
+    let store = TrustStore::open(Memory::default());
     assert_eq!(store.settings(), TrustStoreSettings::default());
     assert!(store.non_defaults().is_empty());
 }
@@ -230,9 +225,8 @@ fn a_ttl_reads_never_from_text_as_none() {
 
 #[test]
 fn a_store_takes_new_waiting_settings_with_an_empty_queue() {
-    let directory = tempfile::tempdir().unwrap();
     let built = TrustStore::builder()
-        .state_dir(directory.path())
+        .storage(Memory::default())
         .limits(limits(3))
         .ipv6_prefix(48)
         .rotation(rotation())
