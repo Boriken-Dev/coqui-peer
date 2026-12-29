@@ -275,8 +275,11 @@ pub fn pem::decode(text: &str) -> Option<pem::Block<'_>>;     // the first block
   process id, the time and a per-process counter, so writes in one instant never share one),
   sync it, then give it the target's name. `write_new` hard-links it, which fails with
   `AlreadyExists` when `path` exists: an existing file is never replaced, and of concurrent
-  writers exactly one wins. `replace` renames it over the target, so a reader sees the old
-  contents or the new. The temporary file is removed on every path.
+  writers exactly one wins. On Unix, where hard links are refused (an Android app's own
+  files, a FAT volume), it renames under a lock on the directory instead; that holds back
+  other `write_new` calls, not a program that makes `path` its own way. `replace` renames
+  it over the target, so a reader sees the old contents or the new. The temporary file is
+  removed on every path.
 - `Access::OwnerOnly` is mode `0600` on Unix; on Windows the file inherits its directory's ACL.
 - `pem::decode` returns `None` when no block is complete or its body is not base64; header
   lines are trimmed.

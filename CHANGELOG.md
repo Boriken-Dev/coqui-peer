@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The guatiao and guatiao-serde dependencies, and the `ToValue`, `FromValue` and `Schema` impls of the settings types and `Digest`, `WhenFull`. Nothing writes a settings value out any more.
 - `settings(..)` on the three builders.
 
+### Fixed
+
+- `file::write_new` works where hard links are refused, as they are to an app on Android: it renames the finished file into place under a lock on its directory, so an identity can be made and kept there.
+- On Android the trust store takes its lock on `peers/waiting.lock` whatever the Rust release: `rustix` is a dependency there, and only there.
+
 ## [0.0.0-alpha.1] - 2026-10-29
 
 ### Changed

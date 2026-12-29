@@ -57,6 +57,10 @@ rand_core = { version = "0.6", default-features = false, features = ["getrandom"
 # The channel contract and framing, behind `coqui-transport`. It never depends on this crate.
 coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# File locks, which the standard library has on Android only in releases newer than `rust-version`.
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
 # Temporary store directories.
 tempfile = "3"

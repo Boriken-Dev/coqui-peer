@@ -762,7 +762,7 @@ impl TrustStore {
             .truncate(false)
             .open(self.root.join("waiting.lock"))
             .ok()?;
-        file.lock().ok()?;
+        file::lock(&file).ok()?;
         Some(file)
     }
 
