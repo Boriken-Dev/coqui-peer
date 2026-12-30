@@ -17,8 +17,9 @@ use crate::file;
 ///   record so and checks it. On Windows a file inherits its directory's access control list,
 ///   whichever the access.
 /// - Nothing is created until a record is written or a lock taken; the directories are then.
-/// - [`lock`](Storage::lock) locks an empty file of that name, which stays; `None` where the file
-///   system has no locks.
+/// - [`lock`](Storage::lock) locks an empty file of that name, which stays, opening it for reading
+///   if writing is denied. It returns `None` where the file system has no locks. On such a file
+///   system, two programs that change the same file at once may lose one change.
 /// - On Unix, where hard links are refused (an Android app's own files, a FAT volume), a
 ///   [`create`](Storage::create) holds back other creates by a lock on the directory. A
 ///   [`replace`](Storage::replace) of the same name at that instant can be written over there.
