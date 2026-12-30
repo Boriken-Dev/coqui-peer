@@ -59,7 +59,7 @@ hmac = { version = "0.13", default-features = false, optional = true }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"], optional = true }
 
 # The channel contract and framing, behind `coqui-transport`. It never depends on this crate.
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1", optional = true }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "294c3784e8f802c70fc050b250d6da5024b13b16", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # File locks, behind `folder`: the standard library has them on Android only in releases newer than `rust-version`.
