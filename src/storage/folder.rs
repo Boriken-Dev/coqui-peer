@@ -226,14 +226,17 @@ impl Storage for Folder {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let file = file::retried(|| match options.open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                fs::File::open(&path).map_err(|_| error)
+            }
+            result => result,
+        })?;
         match file::lock(&file) {
             Ok(()) => Ok(Some(Box::new(file))),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(error) if file::no_locks(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }

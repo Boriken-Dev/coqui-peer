@@ -124,6 +124,41 @@ fn an_owner_only_record_is_mode_0600() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_read_only_lock_file_still_excludes_other_holders() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("accepted.lock");
+    let original = fs::File::create(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+
+    let folder = Folder::at(directory.path());
+    let first = folder.lock("accepted.lock")?.expect("the first lock");
+    let start = Barrier::new(2);
+    let (acquired, result) = mpsc::channel();
+    thread::scope(|scope| -> io::Result<()> {
+        scope.spawn(|| {
+            start.wait();
+            acquired.send(folder.lock("accepted.lock")).unwrap();
+        });
+        start.wait();
+        let while_held = result.recv_timeout(Duration::from_millis(100));
+        drop(first);
+        assert!(matches!(while_held, Err(RecvTimeoutError::Timeout)));
+        assert!(result.recv().unwrap()?.is_some(), "the second lock");
+        Ok(())
+    })?;
+
+    let kept = fs::metadata(path)?;
+    assert_eq!(kept.ino(), original.metadata()?.ino());
+    assert_eq!(kept.permissions().mode() & 0o777, 0o444);
+    Ok(())
+}
+
 #[test]
 fn a_folder_of_secrets_reads_what_it_writes() {
     let directory = tempfile::tempdir().unwrap();
