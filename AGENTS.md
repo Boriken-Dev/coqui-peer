@@ -182,6 +182,7 @@ impl TrustStore {
     pub fn redeem(&self, secret: &[u8; 32]) -> Result<Invitation, Error>;   // uses one; atomic
     pub fn invitations(&self) -> Result<Vec<InvitationEntry>, Error>;
     pub fn revoke_invitation(&self, id: &InvitationId) -> Result<bool, Error>;
+    pub fn prune_invitations(&self, before: SystemTime) -> Result<usize, Error>;
     // rotation
     pub fn announce_successor(&self, old: &PeerId, new: &KeyMaterial) -> Result<(), Error>;
     pub fn successor_key(&self, new: &PeerId) -> Option<KeyMaterial>;
@@ -331,7 +332,10 @@ left back, when there are any, and returns them. Errors: `NotInvited` (unknown, 
 `Expired` (the record is removed), `Io` (the storage failed; the invitation may be gone). `InvalidOptions` only for meaningless values: zero uses or
 validity, a label that is not one line of at most `MAX_LABEL` bytes without surrounding
 spaces. `valid_for` is counted in whole seconds; longer ones and more uses are the caller's
-choice and only widen who may redeem it.
+choice and only widen who may redeem it. `prune_invitations(before)` removes invitations that
+ended at or before the earlier of `before` and the store's clock, and the revocation marks that
+record such an end; it returns how many invitations went. A mark made for an id with no
+invitation has no known end and stays. The store never calls it.
 
 **The payload** (`InvitationOptions::payload`) is the program's own bytes on what an invitation is for, beside the
 label, which is for a person: at most `MAX_PAYLOAD` (4096) bytes, `PayloadTooLong` past it, empty by default. The
@@ -677,7 +681,8 @@ For other languages, and for whoever looks into the storage. UTF-8, LF. The name
 `Folder` they are files. `accepted/`, `waiting/` and `successors/` hold `<64 lowercase hex>.pem`, the name being the SHA-256 id of the key bytes
 (no `sha256:` prefix: `:` is not valid in Windows file names); `invitations/` holds
 `<64 lowercase hex>.inv`, named by the SHA-256 of the secret. A revoked invitation leaves
-`<64 lowercase hex>.revoked` (empty), which refuses redemptions still in flight.
+`<64 lowercase hex>.revoked`, which refuses redemptions still in flight: `Expires: <unix seconds>`
+when the end is known, and empty when it is not. The mark's presence is what means revoked.
 A lock on the name `accepted.lock` (in a `Folder` an empty file) covers reading and changing `accepted/` and `successors/`, and
 accepting out of `waiting/`; where the queue replaces at its total, one on `waiting.lock` covers counting, removing and
 writing `waiting/`. A key record

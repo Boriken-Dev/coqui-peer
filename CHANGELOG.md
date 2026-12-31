@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `TrustStore::prune_invitations(before)` removes invitations ended at or before the earlier of `before` and the store's clock, and revocation marks that record such an end. The mark is `Expires: <unix seconds>` when the end is known, and empty when it is not; a mark made for an id with no invitation has no known end and stays. The store does not call it.
 - **An invitation carries bytes of the program's own.** `InvitationOptions::payload` (at most `MAX_PAYLOAD`, 4096 bytes, else `Error::PayloadTooLong`; empty by default) is stored with the invitation, unread and unencrypted, and handed back as `Invitation::payload` and `InvitationEntry::payload`; the joiner is never sent it. A responder's `pair::Paired::invitation` is the invitation it redeemed. An invitation record may carry a `Payload:` line.
 - **The application owns the storage.** `storage::Storage` is the trait it implements to keep identities and trust where it wants them (`read`, `create`, `replace`, `take`, `list`, `lock`), `storage::Memory` keeps records in the process, and `storage::Folder` (feature `folder`, off by default) keeps them in files. `storage::check_name` is the rule for names, and `Arc<S>`, `Box<S>` and `&S` of a storage are storages.
 - `storage::read_or_create(storage, name, access, make)` opens a record or makes it once, concurrent callers all getting the same: what a method crate's `open_or_create` is written on. Its error is the caller's own, which `io::Error` converts into.
