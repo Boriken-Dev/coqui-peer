@@ -440,7 +440,7 @@ pub enum RotationEvent {
 /// waiting/<64 lowercase hex>.pem      the same, for a peer that proved its key and was refused
 /// successors/<64 lowercase hex>.pem   an announced successor key, named by its id
 /// invitations/<64 lowercase hex>.inv  an open invitation, named by the SHA-256 of its secret
-/// invitations/<64 lowercase hex>.revoked  empty: the invitation was revoked
+/// invitations/<64 lowercase hex>.revoked  revoked; `Expires: <unix seconds>` when the end is known, else empty
 /// ```
 ///
 /// Before the PEM block a record may hold header lines (PEM allows explanatory text there):
@@ -1153,7 +1153,7 @@ impl TrustStore {
             label,
             payload,
         } = parse_invitation(&record).ok_or(Error::NotInvited)?;
-        if self.is_revoked(&id)? {
+        if self.revocation_found(&id, expires)? {
             return Err(Error::NotInvited);
         }
         if self.clock.now() >= from_unix_seconds(expires) {
@@ -1168,10 +1168,22 @@ impl TrustStore {
             );
             // A revocation that came while the record was claimed wins: either it sees this
             // record and removes it, or this sees its mark and does. Not knowing is as revoked.
-            let revoked = self.is_revoked(&id);
-            if !matches!(revoked, Ok(false)) {
+            match self.revocation_found(&id, expires) {
+                Ok(true) => {
+                    let _ = self.storage.take(&name);
+                    return Err(Error::NotInvited);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = self.storage.take(&name);
+                    return Err(error);
+                }
+            }
+            // Once the end has passed, prune_invitations may have removed the mark, so
+            // finding none proves nothing.
+            if self.clock.now() >= from_unix_seconds(expires) {
                 let _ = self.storage.take(&name);
-                return Err(revoked.err().unwrap_or(Error::NotInvited));
+                return Err(Error::Expired);
             }
         }
         Ok(Invitation {
@@ -1221,18 +1233,114 @@ impl TrustStore {
 
     /// Revokes an invitation; `true` when it was open. A redemption in flight when it is
     /// revoked fails, and its remaining uses are not restored: a `<64 hex>.revoked` record
-    /// marks the revocation before the invitation goes.
+    /// marks the revocation before the invitation goes. The mark is `Expires: <unix seconds>`
+    /// when the end is known, and empty when it is not.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when the revocation cannot be recorded or the invitation removed.
     pub fn revoke_invitation(&self, id: &InvitationId) -> Result<bool, Error> {
-        self.create(&revoked_name(id), "")?;
-        Ok(self.storage.take(&invitation_name(id))?.is_some())
+        let name = invitation_name(id);
+        let read = self.storage.read(&name)?;
+        let from_read = read
+            .as_deref()
+            .and_then(|bytes| parse_invitation(bytes))
+            .map(|record| record.expires);
+        let mark = revoked_name(id);
+        let created = self.create(&mark, &revoked_text(from_read))?;
+        let taken = self.storage.take(&name)?;
+        let expires = from_read.or_else(|| {
+            taken
+                .as_deref()
+                .and_then(|bytes| parse_invitation(bytes))
+                .map(|record| record.expires)
+        });
+        if let Some(expires) = expires {
+            let empty = if created {
+                from_read.is_none()
+            } else {
+                self.storage
+                    .read(&mark)?
+                    .is_some_and(|found| found.is_empty())
+            };
+            if empty {
+                self.replace(&mark, &revoked_text(Some(expires)))?;
+            }
+        }
+        Ok(taken.is_some())
     }
 
-    fn is_revoked(&self, id: &InvitationId) -> Result<bool, Error> {
-        Ok(self.storage.read(&revoked_name(id))?.is_some())
+    /// Removes every invitation that ended at or before `before`, and returns how many it removed.
+    ///
+    /// The limit is the earlier of `before` and the store's clock, so nothing that has not ended
+    /// is removed, also when `before` is in the future. A revocation mark is removed when it
+    /// records an end at or before that limit; a mark with no recorded end stays, and marks are
+    /// not counted. A record that does not parse is left where it is. The store never calls this
+    /// itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the storage fails.
+    pub fn prune_invitations(&self, before: SystemTime) -> Result<usize, Error> {
+        let limit = before.min(self.clock.now());
+        let mut removed = 0;
+        for name in self.storage.list(INVITATIONS)? {
+            let Some(id) = name
+                .strip_suffix(".inv")
+                .filter(|stem| is_hex_name(stem))
+                .and_then(|stem| stem.parse::<InvitationId>().ok())
+            else {
+                continue;
+            };
+            let record_name = invitation_name(&id);
+            let Some(bytes) = self.storage.read(&record_name)? else {
+                continue;
+            };
+            let Some(record) = parse_invitation(&bytes) else {
+                continue;
+            };
+            if from_unix_seconds(record.expires) > limit {
+                continue;
+            }
+            if self.storage.take(&record_name)?.is_some() {
+                removed += 1;
+            }
+        }
+        for name in self.storage.list(INVITATIONS)? {
+            let Some(id) = name
+                .strip_suffix(".revoked")
+                .filter(|stem| is_hex_name(stem))
+                .and_then(|stem| stem.parse::<InvitationId>().ok())
+            else {
+                continue;
+            };
+            let mark_name = revoked_name(&id);
+            let Some(bytes) = self.storage.read(&mark_name)? else {
+                continue;
+            };
+            let Some(expires) = recorded_end(&bytes) else {
+                continue;
+            };
+            if from_unix_seconds(expires) <= limit {
+                self.storage.take(&mark_name)?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Whether a revocation mark is present. An empty one is given `expires`; a failure of that
+    /// write is ignored.
+    fn revocation_found(&self, id: &InvitationId, expires: u64) -> Result<bool, Error> {
+        let name = revoked_name(id);
+        match self.storage.read(&name)? {
+            Some(mark) => {
+                if mark.is_empty() {
+                    let _ = self.replace(&name, &revoked_text(Some(expires)));
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Records `new` as the pending successor of the accepted key `old`, replacing a successor
@@ -1587,6 +1695,20 @@ fn successor_text(old: &PeerId, proven: Option<u64>, key: &KeyMaterial) -> Strin
     }
     text.push_str(&pem::encode(&key.label, &key.bytes));
     text
+}
+
+/// A revocation mark: `Expires: <unix seconds>` when the end is known, empty when it is not.
+fn revoked_text(expires: Option<u64>) -> String {
+    expires.map_or(String::new(), |expires| format!("Expires: {expires}\n"))
+}
+
+/// The end a revocation mark records, when it records one.
+fn recorded_end(mark: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(mark).ok()?;
+    text.lines().find_map(|line| {
+        line.strip_prefix("Expires: ")
+            .and_then(|value| value.trim().parse().ok())
+    })
 }
 
 fn invitation_text(expires: SystemTime, uses: u32, label: &str, payload: &[u8]) -> String {

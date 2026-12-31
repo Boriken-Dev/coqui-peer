@@ -5,15 +5,15 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{New, Place, over_each_storage};
+use common::{New, Place, Watched, over_each_storage};
 use coqui_peer::storage::Access;
 use coqui_peer::{
-    Clock, Error, InvitationOptions, KeyMaterial, MAX_PAYLOAD, PeerId, Random, RotationEvent,
-    RotationOptions, TrustStore, WaitingLimits,
+    Clock, Error, Invitation, InvitationId, InvitationOptions, KeyMaterial, MAX_PAYLOAD, PeerId,
+    Random, RotationEvent, RotationOptions, TrustStore, WaitingLimits,
 };
 
 fn builder(new: New) -> (Place, coqui_peer::TrustStoreBuilder) {
@@ -53,6 +53,12 @@ over_each_storage! {
     concurrent_redemptions_of_one_use_succeed_once
     an_expired_invitation_is_refused_and_removed
     a_revoked_invitation_cannot_be_redeemed
+    an_ended_invitation_is_pruned_and_an_open_one_stays
+    a_revocation_mark_stays_until_its_end
+    a_mark_for_an_unknown_invitation_is_kept
+    a_pruned_revocation_ends_a_redemption_in_flight
+    a_redeem_that_meets_an_empty_mark_records_the_end
+    redeeming_revoking_and_pruning_together_keep_the_invitations
     meaningless_invitation_options_are_errors
     a_successor_is_promoted_and_the_old_key_retires
     the_retire_window_is_an_option
@@ -391,6 +397,13 @@ impl Hand {
     }
 }
 
+fn options(valid_for: u64, uses: u32) -> InvitationOptions {
+    let mut value = InvitationOptions::default();
+    value.valid_for = Duration::from_secs(valid_for);
+    value.uses = uses;
+    value
+}
+
 /// A deterministic source, for tests only: a counter.
 fn counting() -> Random {
     let next = Arc::new(AtomicU64::new(1));
@@ -573,6 +586,319 @@ fn a_revoked_invitation_cannot_be_redeemed(new: New) {
         store.redeem(&invitation.secret),
         Err(Error::NotInvited)
     ));
+}
+
+fn an_ended_invitation_is_pruned_and_an_open_one_stays(new: New) {
+    let (place, store) = builder(new);
+    let hand = Hand::at(T0);
+    let store = store.clock(hand.clock()).build().unwrap();
+    let random = counting();
+    let ended = store.invite(&random, options(10, 1), "ended").unwrap();
+    let open = store.invite(&random, options(1_000, 2), "open").unwrap();
+    hand.advance(10);
+    // The ended invitation's end is T0 + 10. A limit earlier than that leaves it.
+    let early = UNIX_EPOCH + Duration::from_secs(T0 + 9);
+    assert_eq!(store.prune_invitations(early).unwrap(), 0);
+    assert_eq!(store.invitations().unwrap().len(), 2);
+
+    let future = UNIX_EPOCH + Duration::from_secs(T0 + 1_000_000);
+    assert_eq!(store.prune_invitations(future).unwrap(), 1);
+    let left = store.invitations().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, open.id());
+    let ended_name = format!("invitations/{}.inv", ended.id());
+    assert!(place.storage.read(&ended_name).unwrap().is_none());
+
+    let junk_id = InvitationId::of(&[3; 32]);
+    let junk = format!("invitations/{}.inv", junk_id.hex());
+    assert!(
+        place
+            .storage
+            .create(&junk, b"not an invitation\n", Access::Default)
+            .unwrap()
+    );
+    assert_eq!(store.prune_invitations(future).unwrap(), 0);
+    assert!(place.storage.read(&junk).unwrap().is_some());
+    assert_eq!(store.redeem(&open.secret).unwrap().uses, 1);
+}
+
+fn a_revocation_mark_stays_until_its_end(new: New) {
+    let (place, store) = builder(new);
+    let hand = Hand::at(T0);
+    let store = store.clock(hand.clock()).build().unwrap();
+    let random = counting();
+    let invitation = store.invite(&random, options(100, 1), "").unwrap();
+    let ends = T0 + 100;
+    assert!(store.revoke_invitation(&invitation.id()).unwrap());
+    let mark = format!("{}.revoked", invitation.id());
+    let names = || {
+        let mut found = place.storage.list("invitations").unwrap();
+        found.sort();
+        found
+    };
+    let text = || {
+        let bytes = place
+            .storage
+            .read(&format!("invitations/{mark}"))
+            .unwrap()
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    assert_eq!(names(), vec![mark.clone()]);
+    assert_eq!(text(), format!("Expires: {ends}\n"));
+
+    // An empty mark already there is replaced with the end the invitation recorded.
+    let again = store.invite(&random, options(100, 1), "").unwrap();
+    let again_mark = format!("invitations/{}.revoked", again.id());
+    assert!(
+        place
+            .storage
+            .create(&again_mark, b"", Access::Default)
+            .unwrap()
+    );
+    assert!(store.revoke_invitation(&again.id()).unwrap());
+    let again_bytes = place.storage.read(&again_mark).unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8(again_bytes.to_vec()).unwrap(),
+        format!("Expires: {ends}\n")
+    );
+
+    hand.advance(99);
+    let future = UNIX_EPOCH + Duration::from_secs(T0 + 1_000_000);
+    assert_eq!(store.prune_invitations(future).unwrap(), 0);
+    assert!(names().contains(&mark));
+    hand.advance(1);
+    assert_eq!(store.prune_invitations(future).unwrap(), 0);
+    assert!(!names().iter().any(|name| name.ends_with(".revoked")));
+}
+
+fn a_mark_for_an_unknown_invitation_is_kept(new: New) {
+    let (place, store) = builder(new);
+    let hand = Hand::at(T0);
+    let store = store.clock(hand.clock()).build().unwrap();
+    let id = InvitationId::of(&[9; 32]);
+    assert!(!store.revoke_invitation(&id).unwrap());
+    let name = format!("invitations/{}.revoked", id.hex());
+    assert!(place.storage.read(&name).unwrap().unwrap().is_empty());
+
+    let other = InvitationId::of(&[4; 32]);
+    let other_name = format!("invitations/{}.revoked", other.hex());
+    assert!(
+        place
+            .storage
+            .create(&other_name, b"old\n", Access::Default)
+            .unwrap()
+    );
+    hand.advance(1_000_000);
+    let future = UNIX_EPOCH + Duration::from_secs(T0 + 2_000_000);
+    assert_eq!(store.prune_invitations(future).unwrap(), 0);
+    assert!(place.storage.read(&name).unwrap().unwrap().is_empty());
+    assert!(place.storage.read(&other_name).unwrap().is_some());
+}
+
+fn a_pruned_revocation_ends_a_redemption_in_flight(new: New) {
+    let place = new();
+    let hand = Hand::at(T0);
+    let store_slot: Arc<Mutex<Option<TrustStore>>> = Arc::new(Mutex::new(None));
+    let id_slot: Arc<Mutex<Option<InvitationId>>> = Arc::new(Mutex::new(None));
+    let revoked_reads = Arc::new(AtomicUsize::new(0));
+    let storage = {
+        let store_slot = Arc::clone(&store_slot);
+        let id_slot = Arc::clone(&id_slot);
+        let hand = hand.clone();
+        let revoked_reads = Arc::clone(&revoked_reads);
+        Watched::arc(&place.storage, move |operation, name| {
+            if operation == "read"
+                && name.ends_with(".revoked")
+                && revoked_reads.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                hand.advance(600);
+                let store = store_slot.lock().unwrap().clone().unwrap();
+                let id = id_slot.lock().unwrap().unwrap();
+                store.revoke_invitation(&id).unwrap();
+                let future = UNIX_EPOCH + Duration::from_secs(T0 + 1_000_000);
+                store.prune_invitations(future).unwrap();
+            }
+            Ok(())
+        })
+    };
+    let store = TrustStore::builder()
+        .shared_storage(storage)
+        .clock(hand.clock())
+        .build()
+        .unwrap();
+    *store_slot.lock().unwrap() = Some(store.clone());
+    let invitation = store.invite(&counting(), options(600, 2), "").unwrap();
+    *id_slot.lock().unwrap() = Some(invitation.id());
+    assert!(matches!(
+        store.redeem(&invitation.secret),
+        Err(Error::Expired)
+    ));
+    let stem = invitation.id().hex();
+    assert!(
+        place
+            .storage
+            .read(&format!("invitations/{stem}.inv"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        place
+            .storage
+            .read(&format!("invitations/{stem}.revoked"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn a_redeem_that_meets_an_empty_mark_records_the_end(new: New) {
+    let place = new();
+    let hand = Hand::at(T0);
+    let store_slot: Arc<Mutex<Option<TrustStore>>> = Arc::new(Mutex::new(None));
+    let id_slot: Arc<Mutex<Option<InvitationId>>> = Arc::new(Mutex::new(None));
+    let revoked_reads = Arc::new(AtomicUsize::new(0));
+    let storage = {
+        let store_slot = Arc::clone(&store_slot);
+        let id_slot = Arc::clone(&id_slot);
+        let revoked_reads = Arc::clone(&revoked_reads);
+        Watched::arc(&place.storage, move |operation, name| {
+            if operation == "read"
+                && name.ends_with(".revoked")
+                && revoked_reads.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                let store = store_slot.lock().unwrap().clone().unwrap();
+                let id = id_slot.lock().unwrap().unwrap();
+                // The record is already claimed, so the mark is made with no end.
+                assert!(!store.revoke_invitation(&id).unwrap());
+            }
+            Ok(())
+        })
+    };
+    let store = TrustStore::builder()
+        .shared_storage(storage)
+        .clock(hand.clock())
+        .build()
+        .unwrap();
+    *store_slot.lock().unwrap() = Some(store.clone());
+    let invitation = store
+        .invite(&counting(), InvitationOptions::default(), "")
+        .unwrap();
+    *id_slot.lock().unwrap() = Some(invitation.id());
+    assert!(matches!(
+        store.redeem(&invitation.secret),
+        Err(Error::NotInvited)
+    ));
+    let stem = invitation.id().hex();
+    let mark = place
+        .storage
+        .read(&format!("invitations/{stem}.revoked"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(mark.to_vec()).unwrap(),
+        format!("Expires: {}\n", T0 + 24 * 3600)
+    );
+    assert!(
+        place
+            .storage
+            .read(&format!("invitations/{stem}.inv"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn redeeming_revoking_and_pruning_together_keep_the_invitations(new: New) {
+    let (_place, store) = builder(new);
+    let hand = Hand::at(T0);
+    let store = store.clock(hand.clock()).build().unwrap();
+    // Each draw is one secret. These invitations are open together, so a counter
+    // that steps one byte at a time would repeat a secret after eight draws.
+    let next = Arc::new(AtomicU64::new(1));
+    let random = Random::from_fn(move |out| {
+        out.fill(0);
+        out[..8].copy_from_slice(&next.fetch_add(1, Ordering::SeqCst).to_le_bytes());
+        Ok(())
+    });
+    let long = options(3_600, 1);
+    let short: Vec<Invitation> = (0..2)
+        .map(|_| store.invite(&random, options(2, 1), "").unwrap())
+        .collect();
+    let untouched: Vec<Invitation> = (0..3)
+        .map(|_| store.invite(&random, long.clone(), "").unwrap())
+        .collect();
+    let made: Vec<Invitation> = (0..6)
+        .map(|_| store.invite(&random, options(3_600, 2), "").unwrap())
+        .collect();
+    let hits: Vec<AtomicUsize> = (0..made.len()).map(|_| AtomicUsize::new(0)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..2 {
+                    for (invitation, hit) in made.iter().zip(&hits) {
+                        match store.redeem(&invitation.secret) {
+                            Ok(_) => {
+                                hit.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(Error::NotInvited | Error::Expired) => {}
+                            Err(error) => panic!("{}: {error}", invitation.id()),
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..2 {
+                for invitation in &made[..3] {
+                    store.revoke_invitation(&invitation.id()).unwrap();
+                }
+                std::thread::yield_now();
+            }
+        });
+        let inviting = store.clone();
+        let inviting_random = random.clone();
+        scope.spawn(move || {
+            for _ in 0..3 {
+                inviting.invite(&inviting_random, long.clone(), "").unwrap();
+            }
+        });
+        scope.spawn(|| {
+            let future = UNIX_EPOCH + Duration::from_secs(T0 + 1_000_000);
+            store.prune_invitations(future).unwrap();
+            hand.advance(3);
+            store.prune_invitations(future).unwrap();
+        });
+    });
+    for (invitation, hit) in made.iter().zip(&hits) {
+        assert!(
+            hit.load(Ordering::SeqCst) <= usize::try_from(invitation.uses).unwrap(),
+            "{}",
+            invitation.id()
+        );
+    }
+    for invitation in &made[..3] {
+        assert!(
+            store.redeem(&invitation.secret).is_err(),
+            "{}",
+            invitation.id()
+        );
+    }
+    let open = store.invitations().unwrap();
+    for invitation in &untouched {
+        assert!(
+            open.iter()
+                .any(|entry| entry.id == invitation.id() && entry.uses == invitation.uses),
+            "{}",
+            invitation.id()
+        );
+    }
+    for invitation in &short {
+        assert!(
+            open.iter().all(|entry| entry.id != invitation.id()),
+            "{}",
+            invitation.id()
+        );
+    }
 }
 
 fn meaningless_invitation_options_are_errors(new: New) {
