@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **An invitation carries bytes of the program's own.** `InvitationOptions::payload` (at most `MAX_PAYLOAD`, 4096 bytes, else `Error::PayloadTooLong`; empty by default) is stored with the invitation, unread and unencrypted, and handed back as `Invitation::payload` and `InvitationEntry::payload`; the joiner is never sent it. A responder's `pair::Paired::invitation` is the invitation it redeemed. An invitation record may carry a `Payload:` line.
 - **The application owns the storage.** `storage::Storage` is the trait it implements to keep identities and trust where it wants them (`read`, `create`, `replace`, `take`, `list`, `lock`), `storage::Memory` keeps records in the process, and `storage::Folder` (feature `folder`, off by default) keeps them in files. `storage::check_name` is the rule for names, and `Arc<S>`, `Box<S>` and `&S` of a storage are storages.
 - `storage::read_or_create(storage, name, access, make)` opens a record or makes it once, concurrent callers all getting the same: what a method crate's `open_or_create` is written on. Its error is the caller's own, which `io::Error` converts into.
 - `storage::rules::check(make)` (feature `storage-rules`, off by default) runs every guarantee of `Storage`, races between threads included, against any storage.
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking: `InvitationOptions` is no longer `Copy`.**
 - **Breaking: `TrustStore` is over a storage, not a directory.** `TrustStore::open(dir)?` is `TrustStore::open(Folder::at(dir.join("peers")))` with the feature `folder`, which reads what an earlier build wrote there, or `TrustStore::open(storage)` with your own; it returns the store, not a `Result`, since nothing is read or written until the store is used. The builder's `state_dir(dir)` is `storage(storage)`, or `shared_storage(arc)` for an `Arc<dyn Storage>`; `build()` returns `Result<TrustStore, Missing>`, and `TrustStoreParts` converts with `From`.
 - **Breaking: the module `file` is gone.** `file::Access` is `storage::Access`; `file::write_new(&dir.join(name), ..)` is `Folder::at(dir).create(name, ..)`, which returns `false` where it failed with `AlreadyExists`; `file::replace` is `Folder::replace`. `Folder::of_file(path)` gives the folder and the name of a file a user names.
 - A waiting record states when it was written in a `Since: <unix seconds>` line, from the store's clock, and `WhenTotalFull::ReplaceLargestSource` reads its age there, not from the file's time. A record without the line counts as new.

@@ -48,6 +48,11 @@ fn another_crates_store_answers_redeem_with_an_invitation_it_built() {
     assert_eq!(first.secret, secret);
     assert_eq!(first.uses, 1);
     assert_eq!(first.label, "tablet");
+    assert!(first.payload.is_empty());
+    // A store that keeps a payload assigns it.
+    let mut carried = first.clone();
+    carried.payload = b"its own".to_vec();
+    assert_eq!(carried.payload, b"its own");
     assert_eq!(
         first.expires,
         UNIX_EPOCH + Duration::from_secs(1_800_086_400)

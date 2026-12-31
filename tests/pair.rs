@@ -268,6 +268,40 @@ fn a_store_that_does_not_hold_the_key_it_accepted_is_not_a_pairing() {
 // Invitations.
 
 #[test]
+fn the_responder_gets_the_redeemed_invitation_and_the_joiner_nothing_of_it() {
+    let world = fresh();
+    let (joiner_key, responder_key) = (key(1), key(2));
+    let payload = b"link to the second server".to_vec();
+    let mut options = InvitationOptions::default();
+    options.payload = payload.clone();
+    let invitation = world.store.invite(&counting(7), options, "second").unwrap();
+    let joiner = Pairing::invitation(responder_key.id(), invitation.secret)
+        .join(proven(&joiner_key, &responder_key, b"bound"))
+        .unwrap();
+    let responder = PairingResponder::new(
+        proven(&responder_key, &joiner_key, b"bound"),
+        &world.store,
+        &world.desk,
+        None,
+    );
+    let outcome = run(joiner, responder, &world.desk, |_| {}, untouched);
+    assert_eq!(outcome.joiner.unwrap().invitation, None);
+    for (side, message) in &outcome.log {
+        assert!(
+            !message.windows(payload.len()).any(|part| part == payload),
+            "{side}"
+        );
+    }
+    let paired = outcome.responder.unwrap();
+    assert!(!format!("{paired:?}").contains("108, 105, 110, 107"));
+    let redeemed = paired.invitation.unwrap();
+    assert_eq!(redeemed.id(), invitation.id());
+    assert_eq!(redeemed.label, "second");
+    assert_eq!(redeemed.payload, payload);
+    assert_eq!(redeemed.uses, 0);
+}
+
+#[test]
 fn an_invitation_pairs_once() {
     let world = fresh();
     let (joiner_key, responder_key) = (key(1), key(2));

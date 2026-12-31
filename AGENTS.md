@@ -192,12 +192,13 @@ impl TrustStore {
     pub fn retiring(&self) -> Result<Vec<Retiring>, Error>;
     pub fn take_rotation_events(&self) -> Vec<RotationEvent>;
 }
-pub struct InvitationOptions { pub valid_for: Duration, pub uses: u32 }        // Default: 24 h, 1
-pub struct Invitation { pub secret: [u8; 32], pub expires: SystemTime, pub uses: u32, pub label: String }
-impl Invitation { pub fn id(&self) -> InvitationId; pub fn redeemed(secret: [u8; 32], expires: SystemTime, uses_left: u32, label: &str) -> Result<Invitation, Error>; }   // Debug hides the secret; redeemed is how a PairingStore of another crate builds its redeem answer, label checked as invite does (InvalidOptions)
+pub struct InvitationOptions { pub valid_for: Duration, pub uses: u32, pub payload: Vec<u8> }   // Default: 24 h, 1, empty; Clone, Debug shows the payload's length
+pub struct Invitation { pub secret: [u8; 32], pub expires: SystemTime, pub uses: u32, pub label: String, pub payload: Vec<u8> }
+impl Invitation { pub fn id(&self) -> InvitationId; pub fn redeemed(secret: [u8; 32], expires: SystemTime, uses_left: u32, label: &str) -> Result<Invitation, Error>; }   // Debug hides the secret; redeemed is how a PairingStore of another crate builds its redeem answer, label checked as invite does (InvalidOptions); its payload is empty, a store that keeps one assigns the field
 pub struct InvitationId;   // Copy, Ord, Display/FromStr = 64 hex; InvitationId::of(&secret) = SHA-256
-pub struct InvitationEntry { pub id: InvitationId, pub expires: SystemTime, pub uses: u32, pub label: String }
+pub struct InvitationEntry { pub id: InvitationId, pub expires: SystemTime, pub uses: u32, pub label: String, pub payload: Vec<u8> }
 pub const MAX_LABEL: usize = 128;
+pub const MAX_PAYLOAD: usize = 4096;
 pub struct RotationOptions { pub retire_after: Duration, pub require_approval: bool, pub allow_unproven: bool }  // 24 h, false, false
 pub struct Successor { pub old: PeerId, pub new: PeerId, pub proven: Option<SystemTime> }
 pub struct Retiring { pub id: PeerId, pub successor: Option<PeerId>, pub retires: SystemTime }
@@ -331,6 +332,13 @@ left back, when there are any, and returns them. Errors: `NotInvited` (unknown, 
 validity, a label that is not one line of at most `MAX_LABEL` bytes without surrounding
 spaces. `valid_for` is counted in whole seconds; longer ones and more uses are the caller's
 choice and only widen who may redeem it.
+
+**The payload** (`InvitationOptions::payload`) is the program's own bytes on what an invitation is for, beside the
+label, which is for a person: at most `MAX_PAYLOAD` (4096) bytes, `PayloadTooLong` past it, empty by default. The
+store keeps it with the invitation and never reads it; `redeem`, `invitations` and the responder's `Paired::invitation`
+hand it back. The joiner is never sent it, and it belongs in no link. `Debug` of `InvitationOptions`, `Invitation` and
+`InvitationEntry` shows its length alone. It is stored as it is: whoever reads the storage reads it, so put no secret in
+it. A `PairingStore` of another kind keeps it itself and assigns `Invitation::payload` in its `redeem` answer.
 
 **Rotation.** `announce_successor(old, new)` is for a key the holder of `old` sent over a
 session `old` authenticated; `old` must be accepted and not retiring (`NotAccepted`), `new`
@@ -496,7 +504,8 @@ pub struct PairingResponder;   // new<S: PairingStore + Clone + 'static>(Channel
                                // joiner() -> Option<&KeyMaterial>, deadline() -> Option<SystemTime>,
                                // time_left() -> Option<Duration>, check_deadline(), is_complete(), finish()
 #[non_exhaustive] pub enum Shown { Pin(PairingCode), UserCode { code: UserCode, expires: SystemTime } }
-#[non_exhaustive] pub struct Paired { pub peer: KeyMaterial, pub mode: Mode }
+#[non_exhaustive] pub struct Paired { pub peer: KeyMaterial, pub mode: Mode,
+                                      pub invitation: Option<Invitation> }   // the responder's side of an invitation pairing: what its store's redeem answered
 #[non_exhaustive] pub enum Mode { Invitation, Pin, Device }
 #[non_exhaustive] pub enum PairRefusal { WrongCode, Expired, Exhausted, Throttled, Denied, Disabled }
 #[non_exhaustive] pub enum PairingError { Refused(PairRefusal), Protocol, Unverified, Local(Error) }
@@ -576,7 +585,8 @@ pub struct Rotation;  // announce(&KeyMaterial) -> Vec<u8>; parse(&[u8]) -> Resu
   the attacker. Use PIN mode when the responder cannot be verified.
 
 On success the responder has `accept_key`ed the joiner; the joiner's caller stores
-`Paired::peer`.
+`Paired::peer`. For an invitation the responder's `Paired::invitation` says which one was redeemed (`id()`, label,
+payload); on the joiner's side it is `None`.
 
 **Security model** (what an attacker on the network can and cannot do, with default options):
 
@@ -694,6 +704,7 @@ never the secret:
 Expires: 1800086400           unix seconds
 Uses: 2                       redemptions left, at least 1
 Label: kitchen tablet         optional, one line
+Payload: cHJvZ3JhbSBieXRlcw==  optional: the payload in base64, one line
 ```
 
 `Method:` is required, and a record named other than by 64 lowercase hex is not read.
@@ -706,7 +717,7 @@ secret `0xa0..=0xbf`.
 
 `Error` (non-exhaustive): `InvalidId`, `DigestNotAllowed(Digest)`, `UnknownDigest(String)`, `Material`,
 `NotWaiting`, `AlreadyAccepted`, `NotAccepted`, `NoSuccessor`, `SuccessorTaken`, `NotProven`,
-`NotInvited`, `Expired`, `InvalidOptions`, `InvalidCode`, `Random`, `Io(io::Error)` (the storage's error;
+`NotInvited`, `Expired`, `InvalidOptions`, `PayloadTooLong`, `InvalidCode`, `Random`, `Io(io::Error)` (the storage's error;
 `From<io::Error>`).
 `Display` is one lowercase clause and never includes key material, secrets, paths or the input
 it refused: `UnknownDigest` carries the name, and its `Display` does not quote it.

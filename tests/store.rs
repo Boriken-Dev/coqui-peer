@@ -12,8 +12,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use common::{New, Place, over_each_storage};
 use coqui_peer::storage::Access;
 use coqui_peer::{
-    Clock, Error, InvitationOptions, KeyMaterial, PeerId, Random, RotationEvent, RotationOptions,
-    TrustStore, WaitingLimits,
+    Clock, Error, InvitationOptions, KeyMaterial, MAX_PAYLOAD, PeerId, Random, RotationEvent,
+    RotationOptions, TrustStore, WaitingLimits,
 };
 
 fn builder(new: New) -> (Place, coqui_peer::TrustStoreBuilder) {
@@ -48,6 +48,8 @@ over_each_storage! {
     the_ipv6_prefix_is_configurable
     an_invitation_redeems_once
     an_invitation_with_uses_counts_them_down
+    an_invitations_payload_is_kept_and_handed_back
+    a_payload_past_its_bound_is_refused
     concurrent_redemptions_of_one_use_succeed_once
     an_expired_invitation_is_refused_and_removed
     a_revoked_invitation_cannot_be_redeemed
@@ -449,6 +451,54 @@ fn an_invitation_with_uses_counts_them_down(new: New) {
     assert!(store.redeem(&invitation.secret).is_err());
 }
 
+fn an_invitations_payload_is_kept_and_handed_back(new: New) {
+    let (_place, store) = store(new);
+    // Bytes a header line cannot hold as they are.
+    let payload = b"account 42\n\0\xffUses: 9".to_vec();
+    let options = {
+        let mut value = InvitationOptions::default();
+        value.uses = 3;
+        value.payload = payload.clone();
+        value
+    };
+    assert!(format!("{options:?}").contains("payload_len: 20 "));
+    let invitation = store.invite(&counting(), options, "").unwrap();
+    assert_eq!(invitation.payload, payload);
+    let listed = store.invitations().unwrap().remove(0);
+    assert_eq!((&listed.payload, listed.uses), (&payload, 3));
+    // The redemption writes the record again, with what it held.
+    let first = store.redeem(&invitation.secret).unwrap();
+    assert_eq!((&first.payload, first.uses), (&payload, 2));
+    let second = store.redeem(&invitation.secret).unwrap();
+    assert_eq!((&second.payload, second.uses), (&payload, 1));
+    for shown in [format!("{invitation:?}"), format!("{listed:?}")] {
+        assert!(shown.contains("payload_len: 20"), "{shown}");
+        assert!(
+            !shown.contains("account") && !shown.contains("97, 99"),
+            "{shown}"
+        );
+    }
+}
+
+fn a_payload_past_its_bound_is_refused(new: New) {
+    let (_place, store) = store(new);
+    let options = |length| {
+        let mut value = InvitationOptions::default();
+        value.payload = vec![7; length];
+        value
+    };
+    let refused = store
+        .invite(&counting(), options(MAX_PAYLOAD + 1), "")
+        .unwrap_err();
+    assert!(matches!(refused, Error::PayloadTooLong));
+    assert!(refused.to_string().contains("4096"));
+    assert!(store.invitations().unwrap().is_empty());
+
+    let invitation = store.invite(&counting(), options(MAX_PAYLOAD), "").unwrap();
+    let redeemed = store.redeem(&invitation.secret).unwrap();
+    assert_eq!(redeemed.payload, vec![7; MAX_PAYLOAD]);
+}
+
 fn concurrent_acceptances_of_one_peer_succeed_once(new: New) {
     for round in 0..20 {
         let (_place, store) = store(new);
@@ -741,7 +791,7 @@ fn a_revocation_wins_over_redemptions_in_flight(new: New) {
         for _ in 0..round {
             random.fill(&mut [0u8; 32]).unwrap();
         }
-        let invitation = store.invite(&random, options, "").unwrap();
+        let invitation = store.invite(&random, options.clone(), "").unwrap();
         let wins = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..4 {

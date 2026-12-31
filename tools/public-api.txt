@@ -84,6 +84,7 @@ pub fn coqui_peer::pair::DeskLimits::non_defaults(&self) -> alloc::vec::Vec<coqu
 impl core::default::Default for coqui_peer::pair::DeskLimits
 pub fn coqui_peer::pair::DeskLimits::default() -> Self
 #[non_exhaustive] pub struct coqui_peer::pair::Paired
+pub coqui_peer::pair::Paired::invitation: core::option::Option<coqui_peer::Invitation>
 pub coqui_peer::pair::Paired::mode: coqui_peer::pair::Mode
 pub coqui_peer::pair::Paired::peer: coqui_peer::KeyMaterial
 pub struct coqui_peer::pair::Pairing
@@ -438,6 +439,7 @@ pub coqui_peer::Error::NotAccepted
 pub coqui_peer::Error::NotInvited
 pub coqui_peer::Error::NotProven
 pub coqui_peer::Error::NotWaiting
+pub coqui_peer::Error::PayloadTooLong
 pub coqui_peer::Error::Random
 pub coqui_peer::Error::SuccessorTaken
 pub coqui_peer::Error::UnknownDigest(alloc::string::String)
@@ -485,6 +487,7 @@ pub coqui_peer::Established::session: S
 #[non_exhaustive] pub struct coqui_peer::Invitation
 pub coqui_peer::Invitation::expires: std::time::SystemTime
 pub coqui_peer::Invitation::label: alloc::string::String
+pub coqui_peer::Invitation::payload: alloc::vec::Vec<u8>
 pub coqui_peer::Invitation::secret: [u8; 32]
 pub coqui_peer::Invitation::uses: u32
 impl coqui_peer::Invitation
@@ -498,7 +501,10 @@ pub fn coqui_peer::Invitation::drop(&mut self)
 pub coqui_peer::InvitationEntry::expires: std::time::SystemTime
 pub coqui_peer::InvitationEntry::id: coqui_peer::InvitationId
 pub coqui_peer::InvitationEntry::label: alloc::string::String
+pub coqui_peer::InvitationEntry::payload: alloc::vec::Vec<u8>
 pub coqui_peer::InvitationEntry::uses: u32
+impl core::fmt::Debug for coqui_peer::InvitationEntry
+pub fn coqui_peer::InvitationEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_peer::InvitationId(_)
 impl coqui_peer::InvitationId
 pub fn coqui_peer::InvitationId::hex(&self) -> alloc::string::String
@@ -511,10 +517,13 @@ impl core::str::traits::FromStr for coqui_peer::InvitationId
 pub type coqui_peer::InvitationId::Err = coqui_peer::Error
 pub fn coqui_peer::InvitationId::from_str(&str) -> core::result::Result<Self, coqui_peer::Error>
 #[non_exhaustive] pub struct coqui_peer::InvitationOptions
+pub coqui_peer::InvitationOptions::payload: alloc::vec::Vec<u8>
 pub coqui_peer::InvitationOptions::uses: u32
 pub coqui_peer::InvitationOptions::valid_for: core::time::Duration
 impl core::default::Default for coqui_peer::InvitationOptions
 pub fn coqui_peer::InvitationOptions::default() -> Self
+impl core::fmt::Debug for coqui_peer::InvitationOptions
+pub fn coqui_peer::InvitationOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_peer::KeyMaterial
 pub coqui_peer::KeyMaterial::bytes: alloc::vec::Vec<u8>
 pub coqui_peer::KeyMaterial::label: alloc::string::String
@@ -680,6 +689,7 @@ pub const coqui_peer::FORMAT_VERSION: u32
 pub const coqui_peer::MAX_KEY_BYTES: usize
 pub const coqui_peer::MAX_LABEL: usize
 pub const coqui_peer::MAX_MESSAGE: usize
+pub const coqui_peer::MAX_PAYLOAD: usize
 pub trait coqui_peer::Handshake
 pub type coqui_peer::Handshake::Error: core::error::Error + core::marker::Send + core::marker::Sync + 'static
 pub type coqui_peer::Handshake::Output

@@ -44,8 +44,8 @@ pub use method::{Established, Framing, Handshake, Method};
 pub use random::Random;
 pub use store::{
     FORMAT_VERSION, Invitation, InvitationEntry, InvitationId, InvitationOptions, MAX_LABEL,
-    Retiring, RotationEvent, RotationOptions, Successor, TrustStore, TrustStoreBuilder,
-    TrustStoreParts, TrustStoreSettings, WaitingEntry, WaitingLimits,
+    MAX_PAYLOAD, Retiring, RotationEvent, RotationOptions, Successor, TrustStore,
+    TrustStoreBuilder, TrustStoreParts, TrustStoreSettings, WaitingEntry, WaitingLimits,
 };
 pub use waiting::{
     Admission, DEFAULT_RECORD_INTERVAL, WaitingQueue, WaitingQueueBuilder, WaitingQueueParts,

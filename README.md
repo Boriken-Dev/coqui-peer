@@ -26,8 +26,9 @@ rotation, and a sans-IO handshake trait. A method lives in a crate of its own;
   (`WhenTotalFull::ReplaceLargestSource`), pushes out the oldest of the source holding the most.
   `WaitingQueue` is the same bounding for a host that stores waiting entries elsewhere.
 - **Invitations and key rotation**: one-time pairing secrets the store keeps only as a hash,
-  redeemed atomically; a successor key announced under the current one, promoted once proven,
-  the old key retiring after a window you choose.
+  redeemed atomically, each with a payload of your program's own that the inviter gets back
+  and the joiner never sees; a successor key announced under the current one, promoted once
+  proven, the old key retiring after a window you choose.
 - **Pairing** (module `pair`): a joiner and a responder accept each other's keys by an
   invitation, a short PIN checked by SPAKE2 (feature `pin`), or an RFC 8628-style device flow.
   Sans-IO; codes, pending joiners and decisions are data your app shows and acts on, and every

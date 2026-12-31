@@ -9,7 +9,7 @@ use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
-use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
+use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use sha2::{Digest as _, Sha256};
 
 use crate::clock::{Clock, from_unix_seconds, unix_seconds};
@@ -27,6 +27,9 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// The longest invitation label, in bytes.
 pub const MAX_LABEL: usize = 128;
+
+/// The longest invitation payload, in bytes.
+pub const MAX_PAYLOAD: usize = 4096;
 
 /// Rotation events kept for [`TrustStore::take_rotation_events`]; older ones are dropped.
 const MAX_EVENTS: usize = 1024;
@@ -120,8 +123,8 @@ impl Default for RotationOptions {
     }
 }
 
-/// How [`TrustStore::invite`] makes an invitation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How [`TrustStore::invite`] makes an invitation. `Debug` shows the payload's length alone.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InvitationOptions {
     /// How long the invitation can be redeemed, in whole seconds. Default 24 hours; zero is an
@@ -129,6 +132,12 @@ pub struct InvitationOptions {
     pub valid_for: Duration,
     /// How many times it can be redeemed. Default 1; zero is an error.
     pub uses: u32,
+    /// Bytes of the program's own, saying what the invitation is for: at most [`MAX_PAYLOAD`],
+    /// empty by default. The store keeps them with the invitation and hands them back when it
+    /// is listed or redeemed, without reading them; the joiner is never sent them.
+    ///
+    /// They are stored as they are, so whoever reads the storage reads them: put no secret here.
+    pub payload: Vec<u8>,
 }
 
 impl Default for InvitationOptions {
@@ -136,7 +145,19 @@ impl Default for InvitationOptions {
         Self {
             valid_for: Duration::from_secs(24 * 3600),
             uses: 1,
+            payload: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for InvitationOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvitationOptions")
+            .field("valid_for", &self.valid_for)
+            .field("uses", &self.uses)
+            .field("payload_len", &self.payload.len())
+            .finish()
     }
 }
 
@@ -200,7 +221,8 @@ impl FromStr for InvitationId {
 /// out.
 ///
 /// The store keeps only the [`id`](Invitation::id), never the secret: the caller hands the
-/// secret to the joiner (a link or QR code, with the inviter's id). `Debug` does not show it.
+/// secret to the joiner (a link or QR code, with the inviter's id). `Debug` does not show it,
+/// and shows the payload's length alone.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Invitation {
@@ -213,12 +235,15 @@ pub struct Invitation {
     pub uses: u32,
     /// The inviter's note on whom it is for, one line of at most [`MAX_LABEL`] bytes.
     pub label: String,
+    /// The program's own bytes on what it is for ([`InvitationOptions::payload`]).
+    pub payload: Vec<u8>,
 }
 
 impl Invitation {
     /// An invitation as a [`PairingStore`](crate::pair::PairingStore) of another crate answers
     /// [`redeem`](crate::pair::PairingStore::redeem): the `secret` that was presented, when it
     /// `expires`, the `uses_left` after this redemption (zero for the last) and its `label`.
+    /// The [`payload`](Invitation::payload) is empty: a store that keeps one assigns it.
     ///
     /// # Errors
     ///
@@ -238,6 +263,7 @@ impl Invitation {
             expires,
             uses: uses_left,
             label: label.to_owned(),
+            payload: Vec::new(),
         })
     }
 
@@ -261,6 +287,7 @@ impl fmt::Debug for Invitation {
             .field("expires", &self.expires)
             .field("uses", &self.uses)
             .field("label", &self.label)
+            .field("payload_len", &self.payload.len())
             .finish_non_exhaustive()
     }
 }
@@ -269,8 +296,9 @@ fn valid_label(label: &str) -> bool {
     label.len() <= MAX_LABEL && label.trim() == label && !label.chars().any(char::is_control)
 }
 
-/// An open invitation, as listed: everything but the secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An open invitation, as listed: everything but the secret. `Debug` shows the payload's length
+/// alone.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InvitationEntry {
     /// Its id.
@@ -281,6 +309,21 @@ pub struct InvitationEntry {
     pub uses: u32,
     /// The inviter's note.
     pub label: String,
+    /// The program's own bytes on what it is for ([`InvitationOptions::payload`]).
+    pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for InvitationEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvitationEntry")
+            .field("id", &self.id)
+            .field("expires", &self.expires)
+            .field("uses", &self.uses)
+            .field("label", &self.label)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// A pending successor: `new` was announced by the peer accepted as `old`, and is accepted once
@@ -406,8 +449,8 @@ pub enum RotationEvent {
 /// accepted record `Successor: <64 hex>` (the announced or promoting successor) and
 /// `Retires: <unix seconds>`; in a successor record `Predecessor: <64 hex>` and
 /// `Proven: <unix seconds>`. An invitation is header lines only: `Expires: <unix
-/// seconds>`, `Uses: <count>` and, when not empty, `Label: <text>`; it never holds the
-/// secret. A key record without a `Method:` line, or named otherwise, is not read. Accepting moves
+/// seconds>`, `Uses: <count>` and, when not empty, `Label: <text>` and `Payload: <base64>`; it
+/// never holds the secret. A key record without a `Method:` line, or named otherwise, is not read. Accepting moves
 /// a record from `waiting/` to `accepted/`, rewritten without the `Source:` and `Since:` lines.
 /// `Retires: 0` is a key whose removal could not finish: it is refused, and removing it again
 /// follows its `Successor:`. `accepted.lock` is the name whoever changes `accepted/` or
@@ -1051,6 +1094,7 @@ impl TrustStore {
     ///
     /// [`Error::InvalidOptions`] when `label` is not one line of at most [`MAX_LABEL`]
     /// bytes without surrounding spaces, `uses` is 0 or `valid_for` is zero;
+    /// [`Error::PayloadTooLong`] when the payload is longer than [`MAX_PAYLOAD`] bytes;
     /// [`Error::Random`] when `random` fails; [`Error::Io`] when the storage cannot write it, or
     /// holds one with this secret.
     pub fn invite(
@@ -1062,6 +1106,9 @@ impl TrustStore {
         if !valid_label(label) || options.uses == 0 || options.valid_for.is_zero() {
             return Err(Error::InvalidOptions);
         }
+        if options.payload.len() > MAX_PAYLOAD {
+            return Err(Error::PayloadTooLong);
+        }
         let mut secret = [0u8; 32];
         random.fill(&mut secret)?;
         let expires = from_unix_seconds(
@@ -1072,10 +1119,11 @@ impl TrustStore {
             expires,
             uses: options.uses,
             label: label.to_owned(),
+            payload: options.payload,
         };
         let written = self.create(
             &invitation_name(&invitation.id()),
-            &invitation_text(expires, options.uses, label),
+            &invitation_text(expires, invitation.uses, label, &invitation.payload),
         )?;
         if !written {
             return Err(Error::Io(io::ErrorKind::AlreadyExists.into()));
@@ -1099,7 +1147,12 @@ impl TrustStore {
         // Taking the record is the claim: what is read is what was taken, and only one redeemer
         // gets it.
         let record = self.storage.take(&name)?.ok_or(Error::NotInvited)?;
-        let (expires, uses, label) = parse_invitation(&record).ok_or(Error::NotInvited)?;
+        let Record {
+            expires,
+            uses,
+            label,
+            payload,
+        } = parse_invitation(&record).ok_or(Error::NotInvited)?;
         if self.is_revoked(&id)? {
             return Err(Error::NotInvited);
         }
@@ -1111,7 +1164,7 @@ impl TrustStore {
             // Losing the remaining uses on a write failure fails closed.
             let _ = self.create(
                 &name,
-                &invitation_text(from_unix_seconds(expires), left, &label),
+                &invitation_text(from_unix_seconds(expires), left, &label, &payload),
             );
             // A revocation that came while the record was claimed wins: either it sees this
             // record and removes it, or this sees its mark and does. Not knowing is as revoked.
@@ -1126,6 +1179,7 @@ impl TrustStore {
             expires: from_unix_seconds(expires),
             uses: left,
             label,
+            payload,
         })
     }
 
@@ -1144,7 +1198,7 @@ impl TrustStore {
             else {
                 continue;
             };
-            if let Some((expires, uses, label)) = self
+            if let Some(record) = self
                 .storage
                 .read(&invitation_name(&id))
                 .ok()
@@ -1154,9 +1208,10 @@ impl TrustStore {
             {
                 found.push(InvitationEntry {
                     id,
-                    expires: from_unix_seconds(expires),
-                    uses,
-                    label,
+                    expires: from_unix_seconds(record.expires),
+                    uses: record.uses,
+                    label: record.label,
+                    payload: record.payload,
                 });
             }
         }
@@ -1534,19 +1589,31 @@ fn successor_text(old: &PeerId, proven: Option<u64>, key: &KeyMaterial) -> Strin
     text
 }
 
-fn invitation_text(expires: SystemTime, uses: u32, label: &str) -> String {
+fn invitation_text(expires: SystemTime, uses: u32, label: &str, payload: &[u8]) -> String {
     let mut text = format!("Expires: {}\nUses: {uses}\n", unix_seconds(expires));
     if !label.is_empty() {
         text.push_str(&format!("Label: {label}\n"));
     }
+    if !payload.is_empty() {
+        text.push_str(&format!("Payload: {}\n", BASE64.encode(payload)));
+    }
     text
 }
 
-/// `(expires, uses, label)` of an invitation record; `None` unless `Expires:` and a positive
-/// `Uses:` are present.
-fn parse_invitation(record: &[u8]) -> Option<(u64, u32, String)> {
+/// What an invitation record holds.
+struct Record {
+    expires: u64,
+    uses: u32,
+    label: String,
+    payload: Vec<u8>,
+}
+
+/// Reads an invitation record; `None` unless `Expires:` and a positive `Uses:` are present, or
+/// when its `Payload:` is not base64.
+fn parse_invitation(record: &[u8]) -> Option<Record> {
     let text = core::str::from_utf8(record).ok()?;
     let (mut expires, mut uses, mut label) = (None, None, String::new());
+    let mut payload = Vec::new();
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("Expires: ") {
             expires = value.trim().parse().ok();
@@ -1554,9 +1621,16 @@ fn parse_invitation(record: &[u8]) -> Option<(u64, u32, String)> {
             uses = value.trim().parse::<u32>().ok().filter(|uses| *uses > 0);
         } else if let Some(value) = line.strip_prefix("Label: ") {
             value.trim().clone_into(&mut label);
+        } else if let Some(value) = line.strip_prefix("Payload: ") {
+            payload = BASE64.decode(value.trim().as_bytes()).ok()?;
         }
     }
-    Some((expires?, uses?, label))
+    Some(Record {
+        expires: expires?,
+        uses: uses?,
+        label,
+        payload,
+    })
 }
 
 /// Reads a key record: header lines, then one PEM block.

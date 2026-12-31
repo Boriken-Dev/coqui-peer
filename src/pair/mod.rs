@@ -2,7 +2,7 @@
 //!
 //! Three modes, each of which a responder may turn off ([`PairingOptions`]):
 //!
-//! - **Invitation**: the responder made an [`Invitation`](crate::Invitation) and the joiner
+//! - **Invitation**: the responder made an [`Invitation`] and the joiner
 //!   holds its secret and the inviter's id. The joiner sends the secret only over a channel
 //!   that proved the inviter's key; the responder redeems it.
 //! - **PIN** (feature `pin`): one side shows a short [`Pin`], a person types it on the other,
@@ -47,7 +47,7 @@ use crate::id::PeerId;
 use crate::key::KeyMaterial;
 #[cfg(feature = "pin")]
 use crate::random::Random;
-use crate::store::TrustStore;
+use crate::store::{Invitation, TrustStore};
 use desk::Admission;
 
 /// The first byte of every message.
@@ -244,6 +244,10 @@ pub struct Paired {
     pub peer: KeyMaterial,
     /// How it was paired.
     pub mode: Mode,
+    /// The invitation the responder redeemed, as its store answered: its id, label,
+    /// [`payload`](Invitation::payload) and remaining uses. `None` on the joiner's side and in
+    /// the other modes.
+    pub invitation: Option<Invitation>,
 }
 
 #[derive(Clone)]
@@ -480,6 +484,7 @@ impl PairingJoiner {
             (Joining::Complete, Some(peer)) => Ok(Paired {
                 peer,
                 mode: self.mode,
+                invitation: None,
             }),
             _ => Err(PairingError::Protocol),
         }
@@ -705,6 +710,7 @@ pub struct PairingResponder {
     source: Option<SocketAddr>,
     joiner: Option<KeyMaterial>,
     mode: Option<Mode>,
+    invitation: Option<Invitation>,
     admission: Option<Admission>,
     deadline: Option<SystemTime>,
     out: VecDeque<Vec<u8>>,
@@ -748,6 +754,7 @@ impl PairingResponder {
             source,
             joiner: None,
             mode: None,
+            invitation: None,
             admission: None,
             deadline: None,
             out: VecDeque::new(),
@@ -785,14 +792,18 @@ impl PairingResponder {
         matches!(self.state, Responding::Complete)
     }
 
-    /// The paired joiner, already accepted in the store.
+    /// The paired joiner, already accepted in the store, and the invitation it redeemed.
     ///
     /// # Errors
     ///
     /// [`PairingError::Protocol`] before completion.
     pub fn finish(self) -> Result<Paired, PairingError> {
         match (self.state, self.joiner, self.mode) {
-            (Responding::Complete, Some(peer), Some(mode)) => Ok(Paired { peer, mode }),
+            (Responding::Complete, Some(peer), Some(mode)) => Ok(Paired {
+                peer,
+                mode,
+                invitation: self.invitation,
+            }),
             _ => Err(PairingError::Protocol),
         }
     }
@@ -1017,7 +1028,10 @@ impl PairingResponder {
                 reader.end()?;
                 self.admission = Some(admission);
                 match self.store.redeem(&secret) {
-                    Ok(_) => self.accept(),
+                    Ok(invitation) => {
+                        self.invitation = Some(invitation);
+                        self.accept()
+                    }
                     Err(Error::NotInvited) => Err(self.refuse(PairRefusal::WrongCode)),
                     Err(Error::Expired) => Err(self.refuse(PairRefusal::Expired)),
                     Err(error) => Err(PairingError::Local(error)),

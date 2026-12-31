@@ -35,6 +35,8 @@ pub enum Error {
     /// An option has no meaning: an invitation label that is not one line, zero uses or
     /// validity, an empty code alphabet, a repeated character, length 0.
     InvalidOptions,
+    /// An invitation payload is longer than [`MAX_PAYLOAD`](crate::MAX_PAYLOAD) bytes.
+    PayloadTooLong,
     /// A code holds a character outside its alphabet, or has the wrong length.
     InvalidCode,
     /// The random source failed.
@@ -68,6 +70,11 @@ impl fmt::Display for Error {
             Self::NotInvited => formatter.write_str("no open invitation has this secret"),
             Self::Expired => formatter.write_str("invitation or code expired"),
             Self::InvalidOptions => formatter.write_str("an option has no meaning"),
+            Self::PayloadTooLong => write!(
+                formatter,
+                "invitation payload is longer than {} bytes",
+                crate::MAX_PAYLOAD
+            ),
             Self::InvalidCode => formatter.write_str("code does not fit its alphabet"),
             Self::Random => formatter.write_str("random source failed"),
             Self::Io(_) => formatter.write_str("storage or stream operation failed"),
